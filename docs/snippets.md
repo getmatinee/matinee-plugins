@@ -28,6 +28,32 @@ function saveJSON(key, value) {
 }
 ```
 
+## Values larger than one key
+
+The server refuses a value above 64 KiB. A list or map that grows with the library is stored in parts, one per page of the source, and read back as an array of those parts. Keep each part well below the limit. A step that fails after `appendPart` and runs again adds its part twice, so the reader has to accept duplicates. The helpers need `loadJSON` and `saveJSON`.
+
+```js
+// Grows a value over numbered keys, since one key holds at most 64 KiB. The count is written last, so an interrupted write leaves the earlier parts intact
+function appendPart(key, value) {
+  var count = Number(matinee.storage.get(key)) || 0
+  saveJSON(key + '.' + count, value)
+  matinee.storage.set(key, String(count + 1))
+}
+
+function loadParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  var parts = []
+  for (var i = 0; i < count; i++) parts.push(loadJSON(key + '.' + i))
+  return parts
+}
+
+function deleteParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  for (var i = 0; i < count; i++) matinee.storage.delete(key + '.' + i)
+  matinee.storage.delete(key)
+}
+```
+
 ## Query strings
 
 ```js

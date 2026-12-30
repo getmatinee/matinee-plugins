@@ -35,7 +35,7 @@ A source install fetches exactly three files: `manifest.json`, the entrypoint, a
 }
 ```
 
-- `id`: unique, kebab-case, and must match the registry id. Never change it after publishing, because installs are keyed by it.
+- `id`: unique, 1 to 64 lower-case letters, digits or hyphens starting with a letter or digit, and must match the registry id. Never change it after publishing, because installs are keyed by it.
 - `matinee_min`: oldest compatible server version. Enforced twice: the catalog only offers compatible versions, and the server refuses to load an installed plugin whose manifest demands a newer server.
 - `scopes`: the permissions the plugin requests. Admins approve them at install and update. See [Scopes](#scopes).
 
@@ -48,13 +48,16 @@ A source install fetches exactly three files: `manifest.json`, the entrypoint, a
 | `text` | text input | |
 | `password` | masked input. The server stores the value as entered and never sends it back to the browser | |
 | `number` | numeric input | |
-| `boolean` | checkbox | |
+| `boolean` | switch | |
 | `button` | button that POSTs a named hook, after the form has saved its pending change | `action` (required): the hook name. The hook's JSON body may carry `message` (shown as a notice), `config` (values filled into the form and saved) and `redirect` (an http, https or relative address the browser opens) |
+| `select` | dropdown loaded from a hook, with an empty choice | `options_hook` (required): hook returning `{options: [{value, label}]}` |
 | `multiselect` | checkbox list loaded from a hook | `options_hook` (required): hook returning `{options: [{value, label}]}` |
 | `info` | read-only status text from a hook, polled while the dialog is open | `status_hook` (required): hook returning `{text, busy?, progress?, hide?}` |
 | `usermatch` | two-column matcher: drag local users onto remote rows | `options_hook` (required), see below |
+| `section` | heading for the rows that follow it, up to the next section | `collapsed: true` folds the rows away until the admin opens the heading. Holds no value |
+| `list` | any number of entries that each hold the same fields | `fields` and `add_label` (required), `remove_hook` and `remove_confirm`, see below |
 
-All types accept `key` (required), `label` (required), `required` and `description`, which renders as a hint below the field. Neither the dialog nor the server enforces `required`, so a plugin checks its own config. Keys starting with `_` are conventionally hook-only rows that store no value, such as `_status` and `_run`.
+All types accept `key` (required), `label` (required), `required` and `description`, which renders as a hint below the field. `text`, `password` and `number` also accept a `placeholder`. For a `button`, `label` names the row and `placeholder` is the text on the button, "Start" by default. Neither the dialog nor the server enforces `required`, so a plugin checks its own config. Keys starting with `_` are conventionally hook-only rows that store no value, such as `_status` and `_run`.
 
 The three hook attributes wire config rows to `matinee.http.onRequest` handlers, documented below. Hook-driven rows only work while the plugin is running.
 
@@ -73,6 +76,26 @@ The three hook attributes wire config rows to `matinee.http.onRequest` handlers,
 
 The field stores `{ "remote-id": "matinee-user-id" }` under its config key. An empty or absent value means the admin never touched the matcher, so treat that as "use the suggested matches". Once the admin changes anything, the whole mapping is saved explicitly.
 
+`list` holds a group of settings that exists several times, such as one per server:
+
+```json
+{
+  "key": "servers", "label": "Servers", "type": "list", "add_label": "Add server",
+  "remove_hook": "remove", "remove_confirm": "The library of this server is deleted.",
+  "fields": [
+    { "key": "name", "label": "Name", "type": "text", "required": true },
+    { "key": "token", "label": "API token", "type": "password", "required": true },
+    { "key": "_status", "label": "Status", "type": "info", "status_hook": "status" }
+  ]
+}
+```
+
+- The value is an array of objects. The server gives every entry an `id` that never changes, so no field may use that key. Passwords inside an entry are encrypted and masked like every other password.
+- `fields` takes no `section`, only the types `text`, `password`, `number`, `boolean`, `select`, `info` and `button`. The first text field names the entry in the dialog.
+- The hooks of a row inside an entry are called with `?item=<id>`, which the plugin reads from `req.query.item`. An entry shows its `info` and `button` rows once it is saved.
+- An entry is saved as soon as one field of it is filled in, so a plugin has to cope with incomplete entries.
+- Removing an entry asks for a confirmation with the `remove_confirm` text, calls the `remove_hook` with `?item=<id>` and then saves the list without the entry. When the hook fails, the entry stays.
+
 ## Inbound HTTP: hooks and the OAuth callback
 
 ```js
@@ -84,8 +107,8 @@ matinee.http.onCallback(function (req) {
 })
 ```
 
-- Named hooks are served at `/api/plugins/<id>/hook/<name>` for any HTTP method, **admin-authenticated**, and refused with 403 on a device in kids mode. They power `button` (`action`), `multiselect` (`options_hook`) and `info` (`status_hook`) rows. A hook name is matched without regard to case.
-- The callback is served at `GET /api/plugins/<id>/callback`, **unauthenticated** and limited to 30 requests per 5 minutes per client address and plugin. It exists for OAuth redirects, so validate your own state nonce. It answers 404 while the plugin is stopped or has registered no callback.
+- Named hooks are served at `/api/plugins/<id>/hook/<name>` for any HTTP method, **admin-authenticated**, and refused with 403 on a device in kids mode. They power `button` (`action`), `select` and `multiselect` (`options_hook`), `info` (`status_hook`) and `list` (`remove_hook`) rows. A hook name is matched without regard to case.
+- The callback is served at `GET /api/plugins/<id>/callback`, **unauthenticated** and limited to 30 requests per 5 minutes per client address, counted over all plugins together. It exists for OAuth redirects, so validate your own state nonce. It answers 404 while the plugin is stopped or has registered no callback.
 - `req` carries `method`, `path`, `query` with the first value of each parameter, `headers` with lower-case names, `body` up to 1 MiB, plus `baseUrl`, `webUrl` and `cookies`. `baseUrl` is the public API URL ending in `/api`, taken from Server settings -> General -> Public addresses or else built from the request, where `X-Forwarded-Host` and `X-Forwarded-Proto` count only from an address in `TRUSTED_PROXIES`. `webUrl` is the configured public web URL, and empty when none is set. `cookies` holds the plugin's own callback cookies by name. `Authorization` and `Cookie` headers are stripped before the request reaches the plugin, and no other cookie is handed over.
 - Return `{status, body, contentType}` or `{redirect}`. The default content type is `application/json` for a named hook and `text/html; charset=utf-8` for the callback. Every body is served with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, so plugin markup renders without scripts and without access to the Matinee origin.
 - A redirect must be an http or https address or a relative path, and any other scheme fails the call. The callback answers a redirect with a 302. A named hook hands it to the web app as JSON `{"redirect": ...}`, and the config dialog opens it.
@@ -110,6 +133,7 @@ matinee.http.onCallback(function (req) {
 | `matinee.crypto.randomToken(bytes?)` / `.sha256(text, 'hex' \| 'base64url')` / `.base64(text, 'std' \| 'url')` / `.base64Decode(text)` | - | OAuth state, PKCE and header encoding from the server's standard library. `randomToken` answers unpadded base64url of 1 to 256 random bytes, 32 by default. `sha256` defaults to hex, and `base64url` gives a PKCE S256 challenge. `base64` defaults to padded standard base64, while `url` is unpadded base64url. `base64Decode` reads either alphabet with or without padding |
 | `matinee.playlists.*`, `matinee.music.*` | `playlists` | playlist sync surface, see below |
 | `matinee.users.*`, `matinee.media.*`, `matinee.watch.*` | `watch-states` | watch-state migration surface, see below |
+| `matinee.libraries.*` | `libraries` | libraries filled from another server, see below |
 | `matinee.registerMetadataProvider(def)` | `metadata-providers` | metadata extension point |
 | `matinee.registerScanner(def)` | `scanners` | filename-parser extension point |
 | `matinee.auth.registerProvider(def)` / `.issueTicket(identity)` | `auth` | sign-in provider surface, see below |
@@ -117,7 +141,7 @@ matinee.http.onCallback(function (req) {
 
 ### Scopes
 
-Canonical scopes: `storage`, `network`, `playlists`, `watch-states`, `metadata-providers`, `scanners`, `auth`, `ldap`.
+Canonical scopes: `storage`, `network`, `playlists`, `watch-states`, `metadata-providers`, `scanners`, `auth`, `ldap`, `libraries`.
 
 The admin approves the scopes the registry entry lists, at every install and every update, and the server enforces them:
 
@@ -135,6 +159,7 @@ What each scope unlocks:
 - `scanners`: without it, `matinee.registerScanner` does not exist.
 - `auth`: without it, `matinee.auth` does not exist.
 - `ldap`: without it, `matinee.ldap` does not exist.
+- `libraries`: without it, `matinee.libraries` does not exist. Requires Matinee 2.3.0.
 
 A plugin that registers a scanner replaces how filenames are parsed for every library whose scanner setting selects it, and a plugin with `auth` decides who may sign in, so those two are the widest scopes an admin can grant. They are deliberately separate from `metadata-providers`, since adding a metadata source is a much smaller request.
 
@@ -209,7 +234,7 @@ matinee.music.matchTrack({title, artists, album, duration_ms, isrc, username}) /
 matinee.music.searchTracks({title, artist, username}) // [{media_file_id, title, album, artist, library_id}]
 ```
 
-`addTrack`'s third argument is optional. Called without it, the track is appended at the end and a duplicate is ignored. A sync that passes `source`, `external_id` and the upstream `position` gets upsert semantics instead: the row keeps following the external track, a re-sync updates its position, the same external id resolving to a different local file replaces the old row, and a ghost track with the same `source` and `external_id` is removed. After a full pass, `reconcileTracks` drops the source's rows whose external id was not seen this time. Rows without a source are user-added, and neither call ever touches them.
+`addTrack`'s third argument is optional. Called without it, the track is appended at the end and a duplicate is ignored. A sync that passes `source`, `external_id` and the upstream `position` gets upsert semantics instead: the row keeps following the external track, a re-sync updates its position, the same external id resolving to a different local file replaces the old row, and a ghost track with the same `source` and `external_id` is removed. After a full pass, `reconcileTracks` drops the source's rows whose external id was not seen this time. Rows without a source are user-added, and `reconcileTracks` never removes them. An `addTrack` with a `source` for the same file takes such a row over, so the next pass that misses the external track removes it.
 
 `matchTrack` answers the one local file the track names, or `null`. A file with the same ISRC wins outright. Otherwise the title has to match after its markers are taken off, and a marker that names a different recording, such as "(Live)", "(Instrumental)" or "(Remix)", has to be present on both sides, while "(Remastered 2011)" or "(Radio Edit)" count for nothing. One of the `artists` has to agree with the file's artist or, when the file has none, with the album artist, and a duration more than 15 seconds off rejects the file. Among the files that pass, the closest duration ranks first, then the exact album, then the shortest title. A ghost track stored with `duration_ms` and `isrc` is matched by the same rules after every music scan. Pass the playlist owner as `username` so only that user's libraries are searched.
 
@@ -232,7 +257,55 @@ matinee.watch.setState(userId, mediaFileId, {
 
 `findByProviderIds` with `type: 'movie'` answers the files of movies and documentaries. `type: 'episode'` resolves a series or documentary series by its ids, then the episode by `season` and `episode`. Any one of `tmdb`, `imdb` or `tvdb` may match.
 
-`setState` changes only the fields it is given and writes them as given. There is no newer-wins rule, so a present field overwrites the stored value even when that value is newer or further along, and a plugin that must never regress local progress compares against `getStates` first, the way the Emby and Plex migrations do outside their full sync. A field left out keeps the stored value, and a new row starts unwatched at position 0 with `last_played_at` set to now. `lastPlayedAt` is an RFC 3339 timestamp, and one that does not parse is ignored. The row's `updated_at` is backdated so that bulk writes never count as active streams.
+`setState` changes only the fields it is given and writes them as given. There is no newer-wins rule, so a present field overwrites the stored value even when that value is newer or further along, and a plugin that must never regress local progress compares against `getStates` first, the way the Emby and Plex migrations do outside their full sync. A field left out keeps the stored value, and a new row starts unwatched at position 0 with `last_played_at` set to now. A row that ends up unwatched at position 0 is deleted, as when a user marks the title unwatched. `lastPlayedAt` is an RFC 3339 timestamp, and one that does not parse is ignored. The row's `updated_at` is backdated so that bulk writes never count as active streams.
+
+**Libraries from another server** (scope `libraries`): creates series libraries whose videos another server holds. Users get access to such a library like to any other, and every client plays it without a change. The tubearchivist plugin is built on it.
+
+```js
+matinee.libraries.open({
+  key: 'home',                                  // your id for the library, at most 64 letters, digits, dots, hyphens or underscores
+  name: 'Videos',
+  baseUrl: 'https://tube.example.com',
+  headers: { Authorization: 'Token ...' },      // sent with every request to baseUrl
+  insecure: false,                              // accepts a self-signed certificate
+  folder: '/media/tube',                        // optional, where Matinee finds the same files
+  squarePosters: true,                          // optional, shows the posters of this library square
+  newestFirst: true,                            // optional, lists and plays the newest episode first
+})                                              // {id, created, folderFound}
+matinee.libraries.onSync(function (run) {       // {key, step}
+  matinee.libraries.put(run.key, { series: {}, episodes: [] })  // {added, replaced, local}
+  matinee.libraries.prune(run.key, idsToKeep)   // returns removed count
+  return { done: true }                         // or {progress, item, message}
+})
+matinee.libraries.sync(key, { asked: true })    // queues a scan, false when none was added
+matinee.libraries.files(key)                    // {episodeId: media_file_id}
+matinee.libraries.remove(key)                   // deletes the library
+```
+
+- `open` creates the library on the first call and finds it again by `key` afterwards. Call it each time the plugin loads. While the plugin is stopped or has not opened the library, its videos do not play. The address, the headers and the folder stay in memory and are not stored.
+- With `newestFirst`, seasons and episodes are listed from the highest number to the lowest, and the next episode is the one below it in that list. The apps show the season number without the word "season", so use the year as the season. The episode numbers stay ascending by date.
+- The scan job of the library calls the `onSync` handler again and again with a rising `step`, until it returns `done: true`. Each call has the 60 seconds of every entry point, so do one page of work per step. `progress` is 0-100, `item` appears in the activities panel, and `message` becomes a line in the log of the job. A throw fails the job. The step count starts over at 0 when the plugin is reloaded during a scan.
+- `sync` with `asked: true` always queues the scan. Without it, the scan is skipped when change detection is off for the library or the server.
+- `put` writes one series with some of its episodes, at most a few dozen at a time, since pictures and subtitles are downloaded before it returns. Writing the same values again changes nothing.
+- `prune` removes every episode whose id is not in the list, and series that end up empty. An empty list throws. Call it only after a complete read.
+- `remove` and the removal of a list entry are the only ways to delete a library while the plugin fills it. After an uninstall, the library stays and an administrator deletes it.
+
+A series is `{id, title, overview, poster, backdrop}`. Without `squarePosters`, posters are shown at 2:3, and a wider one is placed whole on a blurred background. An episode has these fields:
+
+| Field | Meaning |
+|---|---|
+| `id` | Unique in the library, letters, digits, dots, hyphens and underscores. Watch states stay with it |
+| `season`, `date` | Season number and `YYYY-MM-DD`. Episodes are numbered by date within their season |
+| `title`, `overview` | Shown as they are |
+| `added`, `version` | Unix seconds. A new `version` or `size` means the file was replaced |
+| `url`, `size` | Address of the file and its size in bytes. The server must answer range requests |
+| `file` | Path of the file below `folder`. It is read from there when it exists and is not smaller than `size`, and from `url` otherwise |
+| `duration`, `videoCodec`, `width`, `height` | Length in seconds and picture, with the codec named as ffprobe does |
+| `audio` | `[{index, codec, language}]`, where `index` is the stream number in the file |
+| `subtitles` | `[{language, url, forced}]`, WebVTT or SubRip files |
+| `image` | Address of the still |
+
+Addresses are relative to `baseUrl`, and one on another host is refused, since every request carries the headers. An administrator who locks the metadata of a series keeps its texts and those of its episodes.
 
 **Scanner (filename parser)** (scope `scanners`): selectable per library in the library edit dialog, overriding how filenames are parsed, for example for anime release naming. Return `null` to fall back to the default parsing, and so does an episode without a positive `episode` or a movie without a `title`. The season still comes from the season folder, or for a file directly in the show folder from an `SxxEyy` code in its name and otherwise 1, so a returned `season` is ignored. A returned `title` replaces the episode title. A movie's `title` and `year` become `Title (Year)`, the same form the built-in parser produces.
 
@@ -244,7 +317,7 @@ matinee.registerScanner({
 })
 ```
 
-**Sign-in provider** (scope `auth`): lets a directory or an identity provider sign users in. A user the provider vouches for gets a Matinee account with the default library grants on first sign-in, a local account with the same username refuses the sign-in and keeps its password until an administrator links it with `POST /admin/users/:id/link`, and linked accounts cannot change or reset a password in Matinee. A username already linked to a different identity refuses the sign-in. While any provider is registered, self-registration and password reset are switched off server-wide. One password provider and one redirect provider may run at a time.
+**Sign-in provider** (scope `auth`): lets a directory or an identity provider sign users in. A user the provider vouches for gets a Matinee account with the default library grants on first sign-in, a local account with the same username refuses the sign-in and keeps its password until an administrator links it with `POST /admin/users/:id/link`, and linked accounts cannot change or reset a password in Matinee. A username already linked to a different identity refuses the sign-in. While any provider is registered, self-registration and password reset are switched off server-wide and every login goes through a password provider, so register one only once the plugin is configured. One password provider and one redirect provider may run at a time.
 
 A **password provider** checks the login form's credentials:
 
@@ -274,7 +347,7 @@ matinee.http.onCallback(function (req) {
 })
 ```
 
-`issueTicket` takes the same identity shape and returns a one-time ticket the login page trades for a session within two minutes. Send a failure back as `/login?sso_error=<message>` and the page shows it. Validate your own state nonce, because the callback is public, and bind it to the browser with a callback cookie. With `webUrl` empty, the redirect above is relative to the API origin, which is right when the web app and the API share one. The oidc-sso plugin shows a fallback that strips `/api` from `baseUrl` instead.
+`issueTicket` takes the same identity shape and returns a one-time ticket the login page trades for a session within two minutes. Send a failure back as `/login?sso_error=<message>`. The page then shows "Could not complete the sign-in" whatever the message says, so write the reason to `matinee.log`. Validate your own state nonce, because the callback is public, and bind it to the browser with a callback cookie. With `webUrl` empty, the redirect above is relative to the API origin, which is right when the web app and the API share one. The oidc-sso plugin shows a fallback that strips `/api` from `baseUrl` instead.
 
 **LDAP** (scope `ldap`): connections to a directory, which the JavaScript runtime cannot open itself. `connect` binds and returns a connection, or `null` when the directory refused the credentials, and throws when it could not be reached. A DN with an empty password is refused without asking the directory, since that would be an unauthenticated bind.
 

@@ -1,0 +1,31 @@
+{
+  "id": "tubearchivist",
+  "name": "TubeArchivist Libraries",
+  "version": "1.0.0",
+  "description": "Show the videos of one or more TubeArchivist servers as Matinee libraries. Channels become series, years become seasons, and every Matinee app plays the videos.",
+  "author": "Michael André Reber",
+  "homepage": "https://github.com/getmatinee/matinee-plugins/tree/main/plugins/tubearchivist",
+  "main": "main.js",
+  "matinee_min": "2.3.0",
+  "scopes": ["libraries", "network", "storage", "watch-states"],
+  "config": [
+    {
+      "key": "servers", "label": "Servers", "type": "list", "add_label": "Add server",
+      "remove_hook": "remove",
+      "description": "Each server becomes one library.",
+      "remove_confirm": "Matinee deletes the library with its watch states. The videos stay on the TubeArchivist server.",
+      "fields": [
+        { "key": "name", "label": "Library name", "type": "text", "required": true },
+        { "key": "url", "label": "Address", "type": "text", "required": true, "placeholder": "http://tubearchivist.local:8000", "description": "Has to be listed in TA_HOST on the server." },
+        { "key": "token", "label": "API token", "type": "password", "required": true, "description": "In TubeArchivist under Settings, Application, Integrations." },
+        { "key": "insecure", "label": "Accept self-signed certificates", "type": "boolean" },
+        { "key": "skip_shorts", "label": "Leave out Shorts", "type": "boolean" },
+        { "key": "skip_streams", "label": "Leave out livestreams", "type": "boolean" },
+        { "key": "folder", "label": "Media folder", "type": "text", "placeholder": "/media/tubearchivist", "description": "Plays the videos straight from disk when Matinee can reach them." },
+        { "key": "watch_user", "label": "Sync watched marks for", "type": "select", "options_hook": "users", "description": "Works both ways. With \"Auto Delete Watched Videos\" on, TubeArchivist deletes what this user finishes." },
+        { "key": "_status", "label": "Status", "type": "info", "status_hook": "status" },
+        { "key": "_sync", "label": "Sync now", "type": "button", "placeholder": "Start", "action": "sync" }
+      ]
+    }
+  ]
+}

@@ -86,7 +86,7 @@ function discovery() {
 }
 
 function redirectUri(req) {
-  return req.baseUrl.replace(/\/+$/, '') + '/plugins/' + matinee.manifest.id + '/callback'
+  return req.baseUrl.replace(/\/+$/, '') + '/plugins/oidc-sso/callback'
 }
 
 // The web app origin, which a server without a configured public web URL derives from the API origin
@@ -139,7 +139,7 @@ function stateCookie(state) {
   return { name: 'state', value: state, maxAge: state ? STATE_TTL_MS / 1000 : -1 }
 }
 
-// Leaves admin unset unless an administrator group is configured, so Matinee keeps its own verdict
+// Leaves admin unset without an administrator group or without the groups claim, so Matinee keeps its own verdict
 function identityFromClaims(claims, cfg) {
   var username = text(claims[cfg.username_claim])
   if (!text(claims.sub)) throw new Error('The token carries no sub claim.')
@@ -151,12 +151,27 @@ function identityFromClaims(claims, cfg) {
     first_name: text(claims.given_name),
     last_name: text(claims.family_name)
   }
-  if (cfg.admin_group) {
-    var groups = claims[cfg.groups_claim]
-    if (typeof groups === 'string') groups = [groups]
-    identity.admin = Array.isArray(groups) && groups.indexOf(cfg.admin_group) !== -1
+  if (!cfg.admin_group) return identity
+  var groups = claims[cfg.groups_claim]
+  if (groups === undefined || groups === null) {
+    matinee.log('the provider sent no ' + cfg.groups_claim + ' claim for ' + username + ', leaving the administrator flag as it is')
+    return identity
   }
+  identity.admin = [].concat(groups).indexOf(cfg.admin_group) !== -1
   return identity
+}
+
+// Discovery documents without the list mean HTTP Basic, which takes both values form-encoded
+function tokenRequest(doc, cfg, form) {
+  var headers = { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }
+  var methods = doc.token_endpoint_auth_methods_supported || ['client_secret_basic']
+  if (methods.indexOf('client_secret_post') !== -1) {
+    form.client_id = cfg.client_id
+    form.client_secret = cfg.client_secret
+  } else {
+    headers.Authorization = 'Basic ' + matinee.crypto.base64(encodeURIComponent(cfg.client_id) + ':' + encodeURIComponent(cfg.client_secret))
+  }
+  return fetchJSON(doc.token_endpoint, { method: 'POST', headers: headers, body: qs(form) })
 }
 
 function start(req) {
@@ -193,17 +208,11 @@ function finish(req) {
   if (!started) throw new Error('The sign-in is unknown or expired. Start it again.')
 
   var doc = discovery()
-  var token = fetchJSON(doc.token_endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: qs({
-      grant_type: 'authorization_code',
-      code: String(req.query.code),
-      redirect_uri: redirectUri(req),
-      client_id: cfg.client_id,
-      client_secret: cfg.client_secret,
-      code_verifier: started.verifier
-    })
+  var token = tokenRequest(doc, cfg, {
+    grant_type: 'authorization_code',
+    code: String(req.query.code),
+    redirect_uri: redirectUri(req),
+    code_verifier: started.verifier
   })
   if (!token.id_token) throw new Error('The token response carries no ID token.')
 
@@ -255,8 +264,10 @@ matinee.http.onRequest('check', function (req) {
 })
 
 var initial = settings()
-matinee.auth.registerProvider({ name: initial.display_name, redirect: true })
-matinee.log('oidc-sso v' + matinee.manifest.version + ' loaded' + (initial.issuer ? ' for ' + initial.issuer : ', not configured yet'))
+// While a provider is registered, self-registration and password reset are off
+var configured = Boolean(initial.issuer && initial.client_id && initial.client_secret)
+if (configured) matinee.auth.registerProvider({ name: initial.display_name, redirect: true })
+matinee.log('oidc-sso v' + matinee.manifest.version + ' loaded' + (configured ? ' for ' + initial.issuer : ', not configured yet'))
 
 // Only Node sees this, during the repo's tests, because goja has no module object
 if (typeof module !== 'undefined' && module.exports) {

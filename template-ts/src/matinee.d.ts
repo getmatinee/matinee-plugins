@@ -5,16 +5,21 @@
 
 // Type declarations for the Matinee plugin host API
 
-// Buttons POST to `action`, multiselect loads `{value, label}` choices from `options_hook` and info reads `status_hook`
+// Buttons POST to `action`, select and multiselect load `{value, label}` choices from `options_hook` and info reads `status_hook`. The fields of a list repeat per entry
 interface MatineeConfigField {
   key: string
   label: string
-  type?: 'text' | 'password' | 'number' | 'boolean' | 'button' | 'multiselect' | 'info' | 'usermatch'
+  type?: 'text' | 'password' | 'number' | 'boolean' | 'button' | 'select' | 'multiselect' | 'info' | 'usermatch' | 'list'
   required?: boolean
   description?: string
   action?: string
   options_hook?: string
   status_hook?: string
+  placeholder?: string
+  fields?: MatineeConfigField[]
+  add_label?: string
+  remove_hook?: string
+  remove_confirm?: string
 }
 
 // While the modal polls, busy shows a spinner and progress from 0 to 100 fills a bar
@@ -113,7 +118,17 @@ interface MatineeTrackSearchResult {
   media_file_id: string
   title: string
   album: string
+  artist: string
   library_id: string
+}
+
+interface MatineeTrackQuery {
+  title: string
+  artists?: string[]
+  album?: string
+  duration_ms?: number
+  isrc?: string
+  username?: string
 }
 
 interface MatineeSearchResult {
@@ -197,6 +212,45 @@ interface MatineeLDAPConnection {
   close(): void
 }
 
+interface MatineeLibraryDefinition {
+  key: string
+  name: string
+  baseUrl: string
+  folder?: string
+  squarePosters?: boolean
+  headers?: Record<string, string>
+  insecure?: boolean
+}
+
+interface MatineeLibrarySeries {
+  id: string
+  title: string
+  overview?: string
+  poster?: string
+  backdrop?: string
+}
+
+// Dates are YYYY-MM-DD, added and version are unix seconds and duration is in seconds
+interface MatineeLibraryEpisode {
+  id: string
+  season: number
+  title: string
+  overview?: string
+  date?: string
+  added?: number
+  version: number
+  duration: number
+  url: string
+  file?: string
+  size: number
+  image?: string
+  videoCodec: string
+  width?: number
+  height?: number
+  audio?: Array<{ index: number; codec: string; language?: string }>
+  subtitles?: Array<{ language: string; url: string; forced?: boolean }>
+}
+
 // Scoped members such as storage, auth and ldap are undefined unless the manifest declares their scope
 interface MatineeHost {
   manifest: MatineeManifest
@@ -227,17 +281,28 @@ interface MatineeHost {
     list(): MatineePlaylistSummary[]
     get(playlistId: string): { id: string; name: string; tracks: MatineePlaylistTrack[]; ghost_tracks: MatineeGhostTrack[] }
     create(ownerUsername: string, name: string): string
-    addTrack(playlistId: string, mediaFileId: string): void
+    addTrack(playlistId: string, mediaFileId: string, opts?: { source?: string; external_id?: string; position?: number }): void
+    reconcileTracks(playlistId: string, source: string, seen: string[]): number
     removeTrack(playlistId: string, mediaFileId: string): void
     addGhostTrack(
       playlistId: string,
-      def: { title: string; artist?: string; album?: string; source?: string; external_id?: string; position?: number }
+      def: {
+        title: string
+        artist?: string
+        album?: string
+        source?: string
+        external_id?: string
+        position?: number
+        duration_ms?: number
+        isrc?: string
+      }
     ): string
     removeGhostTrack(ghostId: string): void
     clearGhostTracks(playlistId: string, source: string): void
   }
   music: {
-    searchTracks(query: string): MatineeTrackSearchResult[]
+    searchTracks(query: string | { title: string; artist?: string; username?: string }): MatineeTrackSearchResult[]
+    matchTrack(query: MatineeTrackQuery): { media_file_id: string } | null
   }
   users: {
     list(): MatineeUser[]
@@ -248,6 +313,15 @@ interface MatineeHost {
   watch: {
     getStates(userId: string): MatineeWatchState[]
     setState(userId: string, mediaFileId: string, opts: MatineeSetStateOptions): void
+  }
+  libraries: {
+    open(def: MatineeLibraryDefinition): { id: string; created: boolean; folderFound: boolean }
+    remove(key: string): void
+    put(key: string, batch: { series: MatineeLibrarySeries; episodes: MatineeLibraryEpisode[] }): { added: number; replaced: number; local: number }
+    prune(key: string, keep: string[]): number
+    files(key: string): Record<string, string>
+    sync(key: string, opts?: { asked?: boolean }): boolean
+    onSync(handler: (run: { key: string; step: number }) => { done?: boolean; progress?: number; item?: string; message?: string }): void
   }
   registerMetadataProvider(def: {
     id: string

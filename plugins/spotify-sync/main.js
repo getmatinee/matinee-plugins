@@ -15,7 +15,9 @@ var PENDING_MAX_AGE_MS = 10 * 60 * 1000
 var ACCOUNTS = 'https://accounts.spotify.com'
 var API = 'https://api.spotify.com'
 var OAUTH_SCOPE = 'playlist-read-private playlist-read-collaborative'
-var TICK_BUDGET_MS = 55000
+var TICK_BUDGET_MS = 20000
+// Raised whenever the stored form of a sync changes, so a sync another plugin version left behind starts over
+var SYNC_FORMAT = 2
 
 function dbg(msg) {
   if (typeof matinee.debug === 'function') matinee.debug(msg)
@@ -41,6 +43,26 @@ function loadJSON(key) {
 
 function saveJSON(key, value) {
   matinee.storage.set(key, JSON.stringify(value))
+}
+
+// Grows a value over numbered keys, since one key holds at most 64 KiB. The count is written last, so an interrupted write leaves the earlier parts intact
+function appendPart(key, value) {
+  var count = Number(matinee.storage.get(key)) || 0
+  saveJSON(key + '.' + count, value)
+  matinee.storage.set(key, String(count + 1))
+}
+
+function loadParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  var parts = []
+  for (var i = 0; i < count; i++) parts.push(loadJSON(key + '.' + i))
+  return parts
+}
+
+function deleteParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  for (var i = 0; i < count; i++) matinee.storage.delete(key + '.' + i)
+  matinee.storage.delete(key)
 }
 
 function qs(obj) {
@@ -95,23 +117,29 @@ function tokenRequest(params) {
   })
 }
 
+// Answers null without a usable login and throws when Spotify could not be asked, which leaves the login for the next attempt
 function ensureTokens() {
   var tokens = loadJSON('oauth.tokens')
   if (!tokens || !tokens.access_token) return null
   if (Date.now() < Number(tokens.expires_at || 0) - 60000) return tokens
-  if (!tokens.refresh_token) return null
-
-  var res = tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token })
-  if (res.status !== 200) {
-    matinee.log('token refresh failed (' + res.status + '): ' + String(res.body).slice(0, 200))
+  if (!tokens.refresh_token) {
+    matinee.storage.delete('oauth.tokens')
     return null
   }
-  var data
+
+  var res = tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token })
+  var data = null
   try {
     data = JSON.parse(res.body)
   } catch (e) {
-    matinee.log('token refresh returned an invalid response')
+  }
+  if (data && data.error === 'invalid_grant') {
+    matinee.storage.delete('oauth.tokens')
+    matinee.log('Spotify withdrew the access of this server, connect the account again')
     return null
+  }
+  if (res.status !== 200 || !data || !data.access_token) {
+    throw new Error('Could not renew the Spotify login (' + res.status + '): ' + String(res.body).slice(0, 200))
   }
   tokens = {
     access_token: data.access_token,
@@ -129,7 +157,7 @@ function redirectUriFor(req) {
 matinee.http.onRequest('connect', function (req) {
   var cfg = matinee.getConfig()
   if (!cfg.client_id) {
-    return { status: 400, body: JSON.stringify({ error: 'Enter the Spotify client ID and save first.' }) }
+    return { status: 400, body: JSON.stringify({ error: 'Enter the client ID first.' }) }
   }
 
   var state = matinee.crypto.randomToken(32)
@@ -219,7 +247,13 @@ matinee.http.onRequest('playlists', function () {
   if (rateBlocked()) {
     return { status: 503, body: JSON.stringify({ error: 'Spotify is limiting requests. Try again in a moment.' }) }
   }
-  var tokens = ensureTokens()
+  var tokens
+  try {
+    tokens = ensureTokens()
+  } catch (e) {
+    matinee.log(e.message)
+    return { status: 503, body: JSON.stringify({ error: 'Could not renew the Spotify login. The reason is under "Logs".' }) }
+  }
   if (!tokens) {
     return { status: 400, body: JSON.stringify({ error: 'Connect your Spotify account first.' }) }
   }
@@ -389,7 +423,13 @@ function startSync() {
     }
     return null
   }
-  var tokens = ensureTokens()
+  var tokens
+  try {
+    tokens = ensureTokens()
+  } catch (e) {
+    matinee.log(e.message)
+    return null
+  }
   if (!tokens) {
     if (requested) {
       matinee.storage.delete('sync.request')
@@ -402,19 +442,66 @@ function startSync() {
   var playlists = []
   for (var i = 0; i < selected.length; i++) playlists.push(String(selected[i]))
   var cursor = {
+    format: SYNC_FORMAT,
     playlists: playlists,
     idx: 0,
     offset: 0,
     total: -1,
     matineePlaylistId: null,
     spotifyName: '',
-    seen: [],
     stats: { matched: 0, ghosts: 0 },
     startedAt: Date.now()
   }
+  deleteParts('sync.seen')
+  adoptByName(loadJSON('sync.last') ? playlists : [])
   saveJSON('sync.cursor', cursor)
   matinee.log('sync started for ' + plural(playlists.length, 'playlist', 'playlists'))
   return cursor
+}
+
+// Playlists synced before any link was stored get the link null, which lets each take over the Matinee playlist of its name
+function adoptByName(spotifyIds) {
+  if (loadJSON('sync.links')) return
+  var links = {}
+  for (var i = 0; i < spotifyIds.length; i++) links[spotifyIds[i]] = null
+  saveJSON('sync.links', links)
+}
+
+function hasSpotifyGhosts(playlistId) {
+  return matinee.playlists.get(playlistId).ghost_tracks.some(function (ghost) { return ghost.source === SOURCE })
+}
+
+// The Matinee playlist that mirrors a Spotify playlist, linked by id because names repeat and change
+function targetPlaylist(spotifyId, name, owner) {
+  var links = loadJSON('sync.links') || {}
+  var byName = Object.create(null)
+  var ids = {}
+  var lists = matinee.playlists.list()
+  for (var i = 0; i < lists.length; i++) {
+    ids[lists[i].id] = true
+    if (String(lists[i].owner_username).toLowerCase() !== owner.trim().toLowerCase()) continue
+    if (lists[i].id === links[spotifyId]) return lists[i].id
+    byName[lists[i].name] = lists[i].id
+  }
+
+  var kept = {}
+  var claimed = {}
+  for (var id in links) {
+    if (links[id] !== null && !ids[links[id]]) continue
+    kept[id] = links[id]
+    if (id !== spotifyId) claimed[links[id]] = true
+  }
+
+  name = name.trim() || 'Spotify playlist'
+  var target = byName[name]
+  if (!target || claimed[target] || (links[spotifyId] !== null && !hasSpotifyGhosts(target))) {
+    var free = name
+    for (var n = 2; byName[free]; n++) free = name + ' (' + n + ')'
+    target = matinee.playlists.create(owner, free)
+  }
+  kept[spotifyId] = target
+  saveJSON('sync.links', kept)
+  return target
 }
 
 function advancePlaylist(cursor) {
@@ -423,8 +510,8 @@ function advancePlaylist(cursor) {
   cursor.total = -1
   cursor.matineePlaylistId = null
   cursor.spotifyName = ''
-  cursor.seen = []
   cursor.retries = 0
+  deleteParts('sync.seen')
   if (cursor.idx < cursor.playlists.length) {
     saveJSON('sync.cursor', cursor)
     return false
@@ -436,12 +523,36 @@ function advancePlaylist(cursor) {
   return true
 }
 
+// Only a complete pass knows which entries Spotify dropped, so all of them stay until then
+function dropUnlisted(playlistId) {
+  var matched = []
+  var ghosts = {}
+  loadParts('sync.seen').forEach(function (part) {
+    matched = matched.concat(part.matched)
+    part.ghosts.forEach(function (id) { ghosts[id] = true })
+  })
+  var removed = matinee.playlists.reconcileTracks(playlistId, SOURCE, matched)
+  matinee.playlists.get(playlistId).ghost_tracks.forEach(function (ghost) {
+    if (ghost.source !== SOURCE || ghosts[ghost.external_id]) return
+    matinee.playlists.removeGhostTrack(ghost.id)
+    removed++
+  })
+  return removed
+}
+
 function syncStep(cursor) {
   if (rateBlocked()) return false
 
-  var tokens = ensureTokens()
+  var tokens
+  try {
+    tokens = ensureTokens()
+  } catch (e) {
+    matinee.log('sync paused: ' + e.message)
+    return false
+  }
   if (!tokens) {
     matinee.storage.delete('sync.cursor')
+    deleteParts('sync.seen')
     matinee.log('sync aborted: Spotify account no longer connected')
     return false
   }
@@ -467,20 +578,18 @@ function syncStep(cursor) {
     cursor.total = Number(page.total) || 0
 
     if (starting) {
-      cursor.matineePlaylistId = matinee.playlists.create(String(cfg.owner_username || ''), cursor.spotifyName)
-      matinee.playlists.clearGhostTracks(cursor.matineePlaylistId, SOURCE)
-      cursor.seen = []
+      cursor.matineePlaylistId = targetPlaylist(spotifyId, cursor.spotifyName, String(cfg.owner_username || ''))
       saveJSON('sync.cursor', cursor)
       dbg('playlist "' + cursor.spotifyName + '" (' + (cursor.idx + 1) + ' of ' + cursor.playlists.length + '): starting')
     }
 
     var items = page.items || []
-    var used = 0
+    var matched = []
+    var ghosts = []
     for (var k = 0; k < items.length; k++) {
       var tr = items[k] && (items[k].item || items[k].track)
       if (!tr || !tr.id) continue
       if (tr.type && tr.type !== 'track') continue
-      used++
 
       var match = matchTrack(tr, String(cfg.owner_username || ''))
       if (match) {
@@ -489,8 +598,7 @@ function syncStep(cursor) {
           external_id: tr.id,
           position: cursor.offset + k
         })
-        cursor.seen.push(tr.id)
-        cursor.stats.matched++
+        matched.push(tr.id)
       } else {
         var artistNames = []
         var artists = tr.artists || []
@@ -507,9 +615,13 @@ function syncStep(cursor) {
           duration_ms: Number(tr.duration_ms) || 0,
           isrc: (tr.external_ids && tr.external_ids.isrc) || ''
         })
-        cursor.stats.ghosts++
+        ghosts.push(tr.id)
       }
     }
+    appendPart('sync.seen', { matched: matched, ghosts: ghosts })
+    cursor.stats.matched += matched.length
+    cursor.stats.ghosts += ghosts.length
+    var used = matched.length + ghosts.length
 
     if (items.length > 0 && used === 0) {
       matinee.log('warning: Spotify returned ' + items.length + ' unreadable entries for "' + cursor.spotifyName + '", the API response format may have changed')
@@ -522,7 +634,7 @@ function syncStep(cursor) {
     // Spotify signals the end with a short page
     cursor.offset += items.length
     if (cursor.offset >= cursor.total || items.length < PAGE_SIZE) {
-      var removed = matinee.playlists.reconcileTracks(cursor.matineePlaylistId, SOURCE, cursor.seen || [])
+      var removed = dropUnlisted(cursor.matineePlaylistId)
       if (removed > 0) {
         dbg('dropped ' + plural(removed, 'track', 'tracks') + ' from "' + cursor.spotifyName + '" that Spotify no longer lists')
       }
@@ -558,6 +670,13 @@ function syncStep(cursor) {
 // Reserves time for the next page before the host's 60-second interrupt, with a decaying estimate so one slow page cannot throttle the sync
 matinee.schedule(1, function () {
   var cursor = loadJSON('sync.cursor')
+  if (cursor && cursor.format !== SYNC_FORMAT) {
+    adoptByName(cursor.playlists.concat(matinee.getConfig().playlists || []))
+    matinee.storage.delete('sync.cursor')
+    matinee.storage.set('sync.request', '1')
+    matinee.log('starting the unfinished sync over')
+    cursor = null
+  }
   if (!cursor) {
     cursor = startSync()
     if (!cursor) return

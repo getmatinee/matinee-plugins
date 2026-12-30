@@ -9,12 +9,14 @@ registry.json duplicates each plugin's description, scopes and homepage so the
 catalog can render before a plugin is installed. Nothing keeps those copies in
 sync with the manifest, so this check does. It also holds every manifest to
 the scopes the server enforces, the checksum a zip download needs, the
-rule that a plugin lives in the directory named after its id, and the
-mechanical UI text rules for manifests and plugin messages.
+id form the server accepts, the rule that a plugin lives in the directory
+named after its id, and the mechanical UI text rules for manifests and
+plugin messages.
 
 It is run from the repository root: python3 scripts/validate.py
 """
 
+import functools
 import json
 import os
 import re
@@ -39,10 +41,10 @@ BANNED = {
 SKIP_DIRS = {".git", "node_modules", "dist"}
 SKIP_FILES = {os.path.join("scripts", "validate.py"), "LICENSE"}
 
-CONFIG_TYPES = {"text", "password", "number", "boolean", "button", "multiselect", "info", "usermatch"}
+CONFIG_TYPES = {"text", "password", "number", "boolean", "button", "select", "multiselect", "info", "usermatch", "list", "section"}
 
 # The scopes the server checks through Manifest.HasScope. Anything else is a typo the admin would approve for nothing
-SCOPES = {"storage", "network", "metadata-providers", "scanners", "watch-states", "playlists", "auth", "ldap"}
+SCOPES = {"storage", "network", "metadata-providers", "scanners", "watch-states", "playlists", "auth", "ldap", "libraries"}
 
 UI_TEXT_BANNED = [
     (re.compile(r"\((?:s|es)\)"), "a (s) plural marker, write the plural the count needs"),
@@ -56,14 +58,31 @@ MANIFEST_TEXT_BANNED = UI_TEXT_BANNED + [
 ]
 JS_STRING = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\"")
 
+# The ids the server accepts. One entry with another id makes it refuse the whole registry
+PLUGIN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
 errors = []
 
 
 def fail(msg):
     errors.append(msg)
 
-def version_key(v):
-    return tuple(int(p) if p.isdigit() else 0 for p in str(v).lstrip("v").split("."))
+def version_components(version):
+    for part in str(version).removeprefix("v").split("."):
+        digits, suffix = re.match(r"([0-9]*)(.*)", part.strip(), re.DOTALL).groups()
+        yield int(digits or 0), suffix
+
+# Orders like CompareVersions in the server, where a suffix such as -rc1 sorts below the bare release
+def compare_versions(a, b):
+    left, right = list(version_components(a)), list(version_components(b))
+    width = max(len(left), len(right))
+    left += [(0, "")] * (width - len(left))
+    right += [(0, "")] * (width - len(right))
+    for (na, sa), (nb, sb) in zip(left, right):
+        ka, kb = (na, sa == "", sa), (nb, sb == "", sb)
+        if ka != kb:
+            return -1 if ka < kb else 1
+    return 0
 
 def check_typography(root):
     for dirpath, dirnames, filenames in os.walk(root):
@@ -96,6 +115,8 @@ def check_registry(root):
         if not pid or not entry.get("name") or not entry.get("versions"):
             fail("registry entry %r must set id, name and versions" % pid)
             continue
+        if not PLUGIN_ID.fullmatch(pid):
+            fail("registry id %r must be 1 to 64 lower-case letters, digits or hyphens and start with a letter or digit" % pid)
 
         for version in entry["versions"]:
             has_source = bool(version.get("source"))
@@ -105,7 +126,7 @@ def check_registry(root):
             if has_download and not version.get("sha256"):
                 fail("%s %s: download needs a sha256" % (pid, version.get("version")))
 
-        latest = max(entry["versions"], key=lambda v: version_key(v["version"]))
+        latest = max(entry["versions"], key=functools.cmp_to_key(lambda a, b: compare_versions(a["version"], b["version"])))
         source = latest.get("source")
         if not source:
             continue
@@ -163,8 +184,8 @@ def check_ui_text(root):
             manifest = json.load(fh)
         for key in ("name", "description"):
             check_text("%s manifest %s" % (pid, key), manifest.get(key) or "", MANIFEST_TEXT_BANNED)
-        for field in manifest.get("config", []):
-            for key in ("label", "description"):
+        for field in with_nested(manifest.get("config", [])):
+            for key in ("label", "description", "add_label", "remove_confirm"):
                 check_text("%s config %s %s" % (pid, field.get("key"), key), field.get(key) or "", MANIFEST_TEXT_BANNED)
         main_path = os.path.join(plugins_dir, pid, manifest.get("main", "main.js"))
         if not os.path.isfile(main_path):
@@ -181,7 +202,13 @@ def check_scopes(pid, scopes):
         if scope not in SCOPES:
             fail("%s: unknown scope %r (one of %s)" % (pid, scope, ", ".join(sorted(SCOPES))))
 
-def check_config_fields(pid, fields):
+# The fields of the config with those of its lists
+def with_nested(fields):
+    for field in fields:
+        yield field
+        yield from field.get("fields") or []
+
+def check_config_fields(pid, fields, nested=False):
     for field in fields:
         key = field.get("key")
         if not key or not field.get("label"):
@@ -193,10 +220,18 @@ def check_config_fields(pid, fields):
                  % (pid, key, ftype, ", ".join(sorted(CONFIG_TYPES))))
         if ftype == "button" and not field.get("action"):
             fail("%s: button field %r must set action" % (pid, key))
-        if ftype in ("multiselect", "usermatch") and not field.get("options_hook"):
+        if ftype in ("select", "multiselect", "usermatch") and not field.get("options_hook"):
             fail("%s: %s field %r must set options_hook" % (pid, ftype, key))
         if ftype == "info" and not field.get("status_hook"):
             fail("%s: info field %r must set status_hook" % (pid, key))
+        if field.get("collapsed") and ftype != "section":
+            fail("%s: %s field %r cannot be collapsed, only a section can" % (pid, ftype, key))
+        if ftype == "list":
+            if nested or not field.get("fields") or not field.get("add_label"):
+                fail("%s: list field %r must set fields and add_label, and a list holds no other list" % (pid, key))
+            check_config_fields(pid, field.get("fields") or [], True)
+        if nested and (ftype in ("multiselect", "usermatch", "section") or key == "id"):
+            fail("%s: list entries take no %s field named %r" % (pid, ftype, key))
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

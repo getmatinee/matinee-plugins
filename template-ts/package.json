@@ -3,9 +3,11 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --format=iife --target=es2017 --outfile=main.js"
+    "build": "esbuild src/main.ts --bundle --format=iife --target=es2017 --outfile=main.js",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.1",
+    "typescript": "^6.0.3"
   }
 }

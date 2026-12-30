@@ -3,15 +3,20 @@
 // License: AGPL-3.0-or-later
 // https://github.com/getmatinee/matinee
 
-// Copies Emby watched flags and resume positions into mapped Matinee accounts
+// Copies watched flags and resume positions of an Emby or Jellyfin server into mapped Matinee accounts
 
 'use strict'
 
 var PAGE_SIZE = 200
-var TICK_BUDGET_MS = 55000
+// The web app waits 30 seconds for a hook, and a hook waits for the running tick
+var TICK_BUDGET_MS = 20000
 var STATUS_CACHE_MS = 30000
+var MAX_ATTEMPTS = 5
+// Raised whenever the stored form of a run changes, so a run another plugin version left behind starts over
+var RUN_FORMAT = 2
 
 var statusCache = null
+var serverCache = null
 
 function dbg(msg) {
   if (typeof matinee.debug === 'function') matinee.debug(msg)
@@ -30,7 +35,7 @@ function sentence(text) {
   return /[.!?]$/.test(text) ? text : text + '.'
 }
 
-var PHASES = { seriesmap: 'matching series', items: 'copying watch states', reconcile: 'unwatching items', nextuser: 'finishing the user' }
+var PHASES = { seriesmap: 'matching series', items: 'copying watch states', nextuser: 'finishing the user' }
 
 function loadJSON(key) {
   var raw = matinee.storage.get(key)
@@ -44,6 +49,36 @@ function loadJSON(key) {
 
 function saveJSON(key, value) {
   matinee.storage.set(key, JSON.stringify(value))
+}
+
+// Grows a value over numbered keys, since one key holds at most 64 KiB. The count is written last, so an interrupted write leaves the earlier parts intact
+function appendPart(key, value) {
+  var count = Number(matinee.storage.get(key)) || 0
+  saveJSON(key + '.' + count, value)
+  matinee.storage.set(key, String(count + 1))
+}
+
+function loadParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  var parts = []
+  for (var i = 0; i < count; i++) parts.push(loadJSON(key + '.' + i))
+  return parts
+}
+
+function deleteParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  for (var i = 0; i < count; i++) matinee.storage.delete(key + '.' + i)
+  matinee.storage.delete(key)
+}
+
+function loadSeriesMap() {
+  return Object.assign.apply(Object, [{}].concat(loadParts('run.seriesmap')))
+}
+
+function clearRun() {
+  matinee.storage.delete('run.request')
+  matinee.storage.delete('run.cursor')
+  deleteParts('run.seriesmap')
 }
 
 function qs(obj) {
@@ -61,19 +96,58 @@ function baseUrl() {
   return String(cfg.server_url || '').replace(/\/+$/, '')
 }
 
-function embyGet(path, params) {
+// Both servers answer the public info without a key. Jellyfin names itself in ProductName, and every other answer is taken as Emby
+function serverKind(info) {
+  return /jellyfin/i.test(String((info && info.ProductName) || '')) ? 'jellyfin' : 'emby'
+}
+
+// Jellyfin takes the key in the Authorization header, and Emby in a header of its own
+function authHeaders(kind, key) {
+  if (kind === 'jellyfin') return { Authorization: 'MediaBrowser Token="' + key + '"' }
+  return { 'X-Emby-Token': key }
+}
+
+// Jellyfin asks for one user's items on the item route with the user as a parameter, where Emby has a route per user
+function userItemsRequest(kind, userId, params) {
+  if (kind === 'jellyfin') {
+    var withUser = { userId: userId }
+    for (var key in params) {
+      if (Object.prototype.hasOwnProperty.call(params, key)) withUser[key] = params[key]
+    }
+    return { path: '/Items', params: withUser }
+  }
+  return { path: '/Users/' + encodeURIComponent(userId) + '/Items', params: params }
+}
+
+function fetchJSON(path, params, headers) {
   var cfg = matinee.getConfig()
   var url = baseUrl() + path
   if (params) url += (path.indexOf('?') === -1 ? '?' : '&') + qs(params)
-  var res = matinee.http.fetch(url, {
-    method: 'GET',
-    headers: { 'X-Emby-Token': String(cfg.api_key || '') },
-    insecure: Boolean(cfg.insecure)
-  })
+  var res = matinee.http.fetch(url, { method: 'GET', headers: headers, insecure: Boolean(cfg.insecure) })
   if (res.status >= 400) {
-    throw new Error('Emby answered ' + res.status + ' for ' + path.split('?')[0])
+    throw new Error('The server answered ' + res.status + ' for ' + path.split('?')[0])
   }
   return JSON.parse(res.body)
+}
+
+// Asked once per server URL, since every request needs the kind for its headers
+function server() {
+  var url = baseUrl()
+  if (!serverCache || serverCache.url !== url) {
+    var info = fetchJSON('/System/Info/Public', null, {})
+    var kind = serverKind(info)
+    serverCache = { url: url, kind: kind, product: kind === 'jellyfin' ? 'Jellyfin' : 'Emby', name: String(info.ServerName || ''), version: String(info.Version || 'unknown') }
+  }
+  return serverCache
+}
+
+function serverGet(path, params) {
+  return fetchJSON(path, params, authHeaders(server().kind, String(matinee.getConfig().api_key || '')))
+}
+
+function userItems(userId, params) {
+  var request = userItemsRequest(server().kind, userId, params)
+  return serverGet(request.path, request.params)
 }
 
 function matchUsers(remoteUsers) {
@@ -126,7 +200,7 @@ function resolvePairs(matched, logSkips) {
 }
 
 function fetchRemoteUsers() {
-  var users = embyGet('/Users')
+  var users = serverGet('/Users')
   var out = []
   for (var i = 0; i < users.length; i++) {
     if (users[i] && users[i].Id) out.push({ id: String(users[i].Id), name: String(users[i].Name || users[i].Id) })
@@ -139,9 +213,8 @@ function providerIdsOf(item) {
   if (!ids) return {}
   var out = {}
   for (var key in ids) {
-    if (Object.prototype.hasOwnProperty.call(ids, key)) {
-      out[key.toLowerCase()] = String(ids[key] || '')
-    }
+    var name = key.toLowerCase()
+    if ((name === 'tmdb' || name === 'imdb' || name === 'tvdb') && ids[key]) out[name] = String(ids[key])
   }
   return out
 }
@@ -195,26 +268,27 @@ function rfc3339(raw) {
   }
 }
 
-// Cached briefly, because the modal polls this every few seconds and each answer costs two Emby round trips
+// Cached briefly, because the modal polls this every few seconds and each answer costs two round trips to the server
 matinee.http.onRequest('status', function () {
   var cfg = matinee.getConfig()
   if (!cfg.server_url || !cfg.api_key) {
-    return { body: JSON.stringify({ text: 'Enter the Emby server URL and API key, then save.' }) }
+    return { body: JSON.stringify({ text: 'Enter the server URL and API key, then save.' }) }
   }
   if (statusCache && Date.now() - statusCache.at < STATUS_CACHE_MS) {
     return { body: statusCache.body }
   }
   var lines = []
   try {
-    var info = embyGet('/System/Info')
-    lines.push('Connected to ' + (info.ServerName || 'Emby') + ' (version ' + (info.Version || 'unknown') + ').')
+    serverCache = null
+    var source = server()
     var matched = matchUsers(fetchRemoteUsers())
+    lines.push('Connected to ' + (source.name || source.product) + ' (' + source.product + ' ' + source.version + ').')
     var resolved = resolvePairs(matched, false)
     var names = []
     for (var i = 0; i < resolved.length; i++) {
       names.push(resolved[i].remoteName + ' -> ' + resolved[i].matineeName)
     }
-    lines.push(plural(matched.length, 'Emby user', 'Emby users') + ', ' + resolved.length + ' paired for the migration')
+    lines.push(plural(matched.length, source.product + ' user', source.product + ' users') + ', ' + resolved.length + ' paired for the migration')
     if (names.length) lines.push(names.join(', '))
   } catch (e) {
     var errBody = JSON.stringify({ text: 'Could not connect. ' + sentence(e && e.message ? e.message : String(e)) + ' Check the server URL and API key.' })
@@ -229,7 +303,7 @@ matinee.http.onRequest('status', function () {
 matinee.http.onRequest('users', function () {
   var cfg = matinee.getConfig()
   if (!cfg.server_url || !cfg.api_key) {
-    return { status: 400, body: JSON.stringify({ error: 'Enter the Emby server URL and API key first.' }) }
+    return { status: 400, body: JSON.stringify({ error: 'Enter the server URL and API key first.' }) }
   }
   var matched = matchUsers(fetchRemoteUsers())
   var remote = []
@@ -250,7 +324,7 @@ matinee.http.onRequest('users', function () {
 matinee.http.onRequest('run', function () {
   var cfg = matinee.getConfig()
   if (!cfg.server_url || !cfg.api_key) {
-    return { status: 400, body: JSON.stringify({ error: 'Enter the Emby server URL and API key first.' }) }
+    return { status: 400, body: JSON.stringify({ error: 'Enter the server URL and API key first.' }) }
   }
   if (loadJSON('run.cursor')) {
     return { body: JSON.stringify({ message: 'A migration is already running.' }) }
@@ -259,12 +333,22 @@ matinee.http.onRequest('run', function () {
   return { body: JSON.stringify({}) }
 })
 
+matinee.http.onRequest('cancel', function () {
+  if (!loadJSON('run.cursor') && matinee.storage.get('run.request') !== '1') {
+    return { body: JSON.stringify({ message: 'No migration is running.' }) }
+  }
+  clearRun()
+  matinee.log('migration cancelled')
+  act({ key: 'migration', done: true })
+  return { body: JSON.stringify({ message: 'The migration was cancelled.' }) }
+})
+
 // Rough completion estimate made of finished users plus the current user's phase
 function runProgress(cursor) {
   var frac = cursor.total > 0 ? Math.min(cursor.offset / cursor.total, 1) : 0
   var w = 0
   if (cursor.phase === 'items') w = cursor.fullSync ? frac : (cursor.pass + frac) / 2
-  else if (cursor.phase === 'reconcile' || cursor.phase === 'nextuser') w = 1
+  else if (cursor.phase === 'nextuser') w = 1
   var base = cursor.users.length ? (cursor.userIdx + w) / cursor.users.length : 0
   return Math.min(99, Math.floor(base * 100))
 }
@@ -286,8 +370,13 @@ matinee.http.onRequest('last-run', function () {
   var last = loadJSON('run.last')
   if (last && last.completedAt) {
     lines.push('Last run: ' + formatTime(last.completedAt) + (last.fullSync ? ', full sync' : ''))
+    if (last.error) lines.push('Stopped after ' + MAX_ATTEMPTS + ' failed attempts. ' + sentence(last.error))
     for (var i = 0; i < (last.users || []).length; i++) {
       var u = last.users[i]
+      if (u.error) {
+        lines.push(u.name + ': skipped after ' + MAX_ATTEMPTS + ' failed attempts. ' + sentence(u.error))
+        continue
+      }
       lines.push(
         u.name + ': ' + u.updated + ' updated, ' + u.skipped + ' already current, ' +
         u.unmatched + ' unmatched' + (last.fullSync ? ', ' + u.unwatched + ' unwatched' : '')
@@ -323,10 +412,11 @@ function startRun() {
     })
   }
   if (!users.length) {
-    matinee.log('migration skipped: no Emby user is matched to a Matinee account')
+    matinee.log('migration skipped: no user of the source server is matched to a Matinee account')
     return null
   }
   var cursor = {
+    format: RUN_FORMAT,
     users: users,
     userIdx: 0,
     phase: 'seriesmap',
@@ -335,7 +425,7 @@ function startRun() {
     fullSync: cfg.full_sync === true,
     startedAt: Date.now()
   }
-  saveJSON('run.seriesmap', {})
+  deleteParts('run.seriesmap')
   saveJSON('run.cursor', cursor)
   matinee.log('migration started for ' + plural(users.length, 'user', 'users') + ', ' + (cursor.fullSync ? 'full sync' : 'additive'))
   return cursor
@@ -343,27 +433,23 @@ function startRun() {
 
 // Episode matching needs the provider IDs of each parent series
 function stepSeriesMap(cursor) {
-  var page = embyGet('/Items', {
+  var page = serverGet('/Items', {
     IncludeItemTypes: 'Series',
     Recursive: 'true',
     Fields: 'ProviderIds',
     StartIndex: cursor.offset,
     Limit: PAGE_SIZE
   })
-  var map = loadJSON('run.seriesmap') || {}
+  var map = {}
   var items = page.Items || []
   for (var i = 0; i < items.length; i++) {
     if (items[i] && items[i].Id) map[String(items[i].Id)] = providerIdsOf(items[i])
   }
-  saveJSON('run.seriesmap', map)
-  var mapped = 0
-  for (var k in map) {
-    if (Object.prototype.hasOwnProperty.call(map, k)) mapped++
-  }
-  dbg('series map: ' + items.length + ' series at offset ' + cursor.offset + ' of ' + (Number(page.TotalRecordCount) || 0) + ', ' + mapped + ' mapped')
+  appendPart('run.seriesmap', map)
+  dbg('series map: ' + items.length + ' series at offset ' + cursor.offset + ' of ' + (Number(page.TotalRecordCount) || 0))
   cursor.offset += PAGE_SIZE
   if (!items.length || cursor.offset >= (Number(page.TotalRecordCount) || 0)) {
-    matinee.log('series map complete: ' + mapped + ' series')
+    matinee.log('series map complete: ' + Object.keys(loadSeriesMap()).length + ' series')
     cursor.phase = 'items'
     cursor.pass = 0
     cursor.offset = 0
@@ -397,7 +483,7 @@ function writeState(userId, fileId, opts, states) {
 }
 
 // Default mode never regresses local state, while full sync mirrors the source values
-function applyItem(user, item, files, states, universe, sourceWatched, fullSync) {
+function applyItem(user, item, files, states, fullSync) {
   var data = item.UserData || {}
   var watched = data.Played === true
   var position = Math.floor(Number(data.PlaybackPositionTicks || 0) / 10000000)
@@ -405,21 +491,22 @@ function applyItem(user, item, files, states, universe, sourceWatched, fullSync)
 
   for (var i = 0; i < files.length; i++) {
     var fileId = files[i]
-    if (fullSync) {
-      universe[fileId] = true
-      if (watched) sourceWatched[fileId] = true
-    }
     var existing = states[fileId]
     if (fullSync) {
-      var samePos = existing && Math.floor(existing.position_seconds) === position
-      if (existing && existing.watched === watched && samePos) {
+      // Any stored state without the watched flag shows up in "Continue watching", so a title played on neither side gets none
+      var same = existing
+        ? existing.watched === watched && Math.floor(existing.position_seconds) === position
+        : !watched && position === 0
+      if (same) {
         user.stats.skipped++
         continue
       }
+      var unwatches = Boolean(existing && existing.watched && !watched)
       var opts = { watched: watched, positionSeconds: position }
       if (lastPlayed) opts.lastPlayedAt = lastPlayed
       writeState(user.matineeId, fileId, opts, states)
-      user.stats.updated++
+      if (unwatches) user.stats.unwatched++
+      else user.stats.updated++
       continue
     }
     if (watched) {
@@ -451,7 +538,7 @@ function stepItems(cursor) {
   if (cursor.offset === 0 && cursor.pass === 0) {
     matinee.log('migrating ' + user.remoteName + ' (' + (cursor.userIdx + 1) + ' of ' + cursor.users.length + ')')
   }
-  var seriesMap = loadJSON('run.seriesmap') || {}
+  var seriesMap = loadSeriesMap()
   var params = {
     Recursive: 'true',
     IncludeItemTypes: 'Movie,Episode',
@@ -463,13 +550,10 @@ function stepItems(cursor) {
   if (!cursor.fullSync) {
     params.Filters = cursor.pass === 0 ? 'IsPlayed' : 'IsResumable'
   }
-  var page = embyGet('/Users/' + encodeURIComponent(user.remoteId) + '/Items', params)
+  var page = userItems(user.remoteId, params)
   cursor.total = Number(page.TotalRecordCount) || 0
 
   var states = loadStates(user)
-  var universe = cursor.fullSync ? loadJSON('run.universe') || {} : {}
-  var sourceWatched = cursor.fullSync ? loadJSON('run.watched') || {} : {}
-
   var items = page.Items || []
   for (var i = 0; i < items.length; i++) {
     var item = items[i]
@@ -479,11 +563,7 @@ function stepItems(cursor) {
       user.stats.unmatched++
       continue
     }
-    applyItem(user, item, files, states, universe, sourceWatched, cursor.fullSync)
-  }
-  if (cursor.fullSync) {
-    saveJSON('run.universe', universe)
-    saveJSON('run.watched', sourceWatched)
+    applyItem(user, item, files, states, cursor.fullSync)
   }
   dbg(
     user.remoteName + (cursor.fullSync ? '' : ' pass ' + (cursor.pass + 1)) + ': ' + items.length +
@@ -498,43 +578,28 @@ function stepItems(cursor) {
       cursor.pass = 1
       return
     }
-    cursor.phase = cursor.fullSync ? 'reconcile' : 'nextuser'
+    cursor.phase = 'nextuser'
   }
-}
-
-// Full sync clears watched state only for files known to the source
-function stepReconcile(cursor) {
-  var user = cursor.users[cursor.userIdx]
-  var universe = loadJSON('run.universe') || {}
-  var sourceWatched = loadJSON('run.watched') || {}
-  var stored = matinee.watch.getStates(user.matineeId)
-  for (var i = 0; i < stored.length; i++) {
-    var st = stored[i]
-    if (!st.watched) continue
-    if (!universe[st.media_file_id]) continue
-    if (sourceWatched[st.media_file_id]) continue
-    matinee.watch.setState(user.matineeId, st.media_file_id, { watched: false, positionSeconds: 0 })
-    user.stats.unwatched++
-  }
-  dbg('reconcile ' + user.remoteName + ': ' + user.stats.unwatched + ' unwatched')
-  cursor.phase = 'nextuser'
 }
 
 function stepNextUser(cursor) {
   var done = cursor.users[cursor.userIdx]
-  matinee.log(
-    'migrated ' + done.remoteName + ': ' + done.stats.updated + ' updated, ' +
-    done.stats.skipped + ' already current, ' + done.stats.unmatched + ' unmatched' +
-    (cursor.fullSync ? ', ' + done.stats.unwatched + ' unwatched' : '')
-  )
-  matinee.storage.delete('run.universe')
-  matinee.storage.delete('run.watched')
+  if (done.error) {
+    matinee.log('skipping ' + done.remoteName + ' after ' + MAX_ATTEMPTS + ' failed attempts: ' + done.error)
+  } else {
+    matinee.log(
+      'migrated ' + done.remoteName + ': ' + done.stats.updated + ' updated, ' +
+      done.stats.skipped + ' already current, ' + done.stats.unmatched + ' unmatched' +
+      (cursor.fullSync ? ', ' + done.stats.unwatched + ' unwatched' : '')
+    )
+  }
   cursor.userIdx++
   cursor.phase = 'items'
   cursor.pass = 0
   cursor.offset = 0
   if (cursor.userIdx >= cursor.users.length) {
     var summary = { completedAt: Date.now(), fullSync: cursor.fullSync, users: [] }
+    var failed = 0
     for (var i = 0; i < cursor.users.length; i++) {
       var u = cursor.users[i]
       summary.users.push({
@@ -542,14 +607,16 @@ function stepNextUser(cursor) {
         updated: u.stats.updated,
         skipped: u.stats.skipped,
         unmatched: u.stats.unmatched,
-        unwatched: u.stats.unwatched
+        unwatched: u.stats.unwatched,
+        error: u.error
       })
+      if (u.error) failed++
     }
     saveJSON('run.last', summary)
-    matinee.storage.delete('run.cursor')
-    matinee.storage.delete('run.seriesmap')
-    matinee.log('migration complete for ' + plural(cursor.users.length, 'user', 'users'))
-    act({ key: 'migration', done: true, message: 'Emby migration finished for ' + plural(cursor.users.length, 'user', 'users') })
+    clearRun()
+    var outcome = plural(cursor.users.length - failed, 'user', 'users') + (failed ? ', ' + failed + ' skipped' : '')
+    matinee.log('migration complete for ' + outcome)
+    act({ key: 'migration', done: true, message: 'Watch-state migration finished for ' + outcome })
     return false
   }
   return true
@@ -559,23 +626,48 @@ function step(cursor) {
   try {
     if (cursor.phase === 'seriesmap') stepSeriesMap(cursor)
     else if (cursor.phase === 'items') stepItems(cursor)
-    else if (cursor.phase === 'reconcile') stepReconcile(cursor)
     if (cursor.phase === 'nextuser' && !stepNextUser(cursor)) return false
     if (cursor.retries) cursor.retries = 0
     saveJSON('run.cursor', cursor)
     return true
   } catch (e) {
+    var reason = String(e && e.message ? e.message : e).slice(0, 300)
     cursor.retries = (cursor.retries || 0) + 1
+    if (cursor.retries >= MAX_ATTEMPTS) return giveUp(cursor, reason)
     saveJSON('run.cursor', cursor)
-    matinee.log('migration error (attempt ' + cursor.retries + ', will retry): ' + (e && e.message ? e.message : String(e)))
+    matinee.log('migration error (attempt ' + cursor.retries + ' of ' + MAX_ATTEMPTS + ', will retry): ' + reason)
     return false
   }
 }
 
-// Reserve time for another page before the host's 60-second interrupt
+// Moves on to the next user. Without the series map no user's episodes can be matched, so a failure there ends the run
+function giveUp(cursor, reason) {
+  if (cursor.phase === 'seriesmap') {
+    saveJSON('run.last', { completedAt: Date.now(), fullSync: cursor.fullSync, users: [], error: reason })
+    clearRun()
+    matinee.log('migration stopped after ' + MAX_ATTEMPTS + ' failed attempts: ' + reason)
+    act({ key: 'migration', done: true, message: 'Could not finish the watch-state migration. ' + sentence(reason) })
+    return false
+  }
+  cursor.users[cursor.userIdx].error = reason
+  cursor.retries = 0
+  if (!stepNextUser(cursor)) return false
+  saveJSON('run.cursor', cursor)
+  return true
+}
+
+// Reserves time for another page, so a tick ends within its budget
 matinee.schedule(1, function () {
   stateCache = null
   var cursor = loadJSON('run.cursor')
+  if (cursor && cursor.format !== RUN_FORMAT) {
+    clearRun()
+    matinee.storage.delete('run.universe')
+    matinee.storage.delete('run.watched')
+    matinee.storage.set('run.request', '1')
+    matinee.log('starting the unfinished migration over')
+    cursor = null
+  }
   if (!cursor) {
     if (matinee.storage.get('run.request') !== '1') return
     cursor = startRun()
