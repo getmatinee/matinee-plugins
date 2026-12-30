@@ -153,14 +153,28 @@ function findUser(conn, cfg, username) {
   return entries.length === 1 ? entries[0] : null
 }
 
+// Every login goes through a registered provider, so the plugin registers only once a sign-in can work
+function configured(cfg) {
+  if (!text(cfg.url) || !text(cfg.user_base_dn) || !text(cfg.user_filter)) return false
+  return text(cfg.bind_dn) ? Boolean(cfg.bind_password) : Boolean(text(cfg.user_dn_template))
+}
+
+// The identity of an entry whose own DN accepts the password, or false
+function signInAs(entry, cfg, username, password) {
+  var conn = matinee.ldap.connect(connectOptions(cfg, entry.dn, password))
+  if (!conn) {
+    dbg('password refused for ' + entry.dn)
+    return false
+  }
+  conn.close()
+  return identityFromEntry(entry, cfg, username)
+}
+
 // Returns an identity to sign in, null for an unknown name, false for a refused password, and throws when the directory is unreachable
 function authenticate(username, password) {
   var cfg = settings(matinee.getConfig())
   username = text(username)
   if (!username || !password) return false
-  if (!text(cfg.url) || !text(cfg.user_base_dn) || !text(cfg.user_filter)) {
-    throw new Error('The LDAP sign-in is not configured yet.')
-  }
 
   if (text(cfg.bind_dn)) {
     var service = matinee.ldap.connect(connectOptions(cfg, text(cfg.bind_dn), String(cfg.bind_password || '')))
@@ -175,33 +189,27 @@ function authenticate(username, password) {
       dbg('no directory entry for ' + username)
       return null
     }
-    var userConn = matinee.ldap.connect(connectOptions(cfg, entry.dn, password))
-    if (!userConn) {
-      dbg('password refused for ' + entry.dn)
-      return false
-    }
-    userConn.close()
-    return identityFromEntry(entry, cfg, username)
+    return signInAs(entry, cfg, username, password)
   }
 
-  var template = text(cfg.user_dn_template)
-  if (!template) throw new Error('Set a service account or a user DN template.')
-  var own = matinee.ldap.connect(connectOptions(cfg, fill(template, matinee.ldap.escapeDN(username)), password))
+  var own = matinee.ldap.connect(connectOptions(cfg, fill(text(cfg.user_dn_template), matinee.ldap.escapeDN(username)), password))
   if (!own) {
     // Direct binds cannot tell an unknown name from a wrong password, so this answers false and a local account stays reachable through the switch
     dbg('bind refused for ' + username)
     return false
   }
+  var found
   try {
-    var found = findUser(own, cfg, username)
-    if (!found) {
-      matinee.log('bound as ' + username + ' but the user filter found no entry, check the user filter and base DN')
-      return false
-    }
-    return identityFromEntry(found, cfg, username)
+    found = findUser(own, cfg, username)
   } finally {
     own.close()
   }
+  if (!found) {
+    matinee.log('bound as ' + username + ' but the user filter found no entry, check the user filter and base DN')
+    return false
+  }
+  // The template and the filter can name two different people, so the password has to open the entry the filter found
+  return signInAs(found, cfg, username, password)
 }
 
 function jsonResponse(body) {
@@ -241,16 +249,18 @@ function testConnection() {
 }
 
 var initial = settings(matinee.getConfig())
-matinee.auth.registerProvider({
-  name: text(initial.display_name) || matinee.manifest.name,
-  authenticate: authenticate
-})
+if (configured(initial)) {
+  matinee.auth.registerProvider({
+    name: text(initial.display_name) || matinee.manifest.name,
+    authenticate: authenticate
+  })
+}
 matinee.http.onRequest('preset-ad', preset('ad'))
 matinee.http.onRequest('preset-freeipa', preset('freeipa'))
 matinee.http.onRequest('test', testConnection)
-matinee.log('ldap-sso v' + matinee.manifest.version + ' loaded' + (text(initial.url) ? ' for ' + text(initial.url) : ', not configured yet'))
+matinee.log('ldap-sso v' + matinee.manifest.version + ' loaded' + (configured(initial) ? ' for ' + text(initial.url) : ', not configured yet'))
 
 // Only Node sees this, during the repo's tests, because goja has no module object
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { authenticate: authenticate, identityFromEntry: identityFromEntry, settings: settings, fill: fill, sameDN: sameDN }
+  module.exports = { authenticate: authenticate, configured: configured, identityFromEntry: identityFromEntry, settings: settings, fill: fill, sameDN: sameDN }
 }

@@ -3,7 +3,7 @@
 // License: AGPL-3.0-or-later
 // https://github.com/getmatinee/matinee
 
-// Tests ldap-sso against a scripted directory, covering the authenticate verdicts, the admin group and filter escaping
+// Tests ldap-sso against a scripted directory, covering the authenticate verdicts, when the provider registers, the admin group and filter escaping
 
 'use strict'
 
@@ -12,6 +12,7 @@ var assert = require('node:assert')
 
 var config = {}
 var directory = { binds: [], searches: [], entries: [], refuse: [] }
+var registered = []
 
 function fakeConnection() {
   return {
@@ -28,7 +29,7 @@ global.matinee = {
   log: function () {},
   debug: function () {},
   getConfig: function () { return config },
-  auth: { registerProvider: function () {} },
+  auth: { registerProvider: function (def) { registered.push(def) } },
   http: { onRequest: function () {} },
   ldap: {
     connect: function (opts) {
@@ -55,7 +56,7 @@ var annaEntry = {
     sAMAccountName: ['anna'],
     mail: ['anna@example.com'],
     givenName: ['Anna'],
-    sn: ['Reber'],
+    sn: ['Muster'],
     memberOf: ['CN=Staff,OU=Groups,DC=example,DC=com', 'cn=matinee admins, ou=groups, dc=example, dc=com']
   }
 }
@@ -77,7 +78,7 @@ test('a service-account lookup binds as the found user and maps the entry', func
     username: 'anna',
     email: 'anna@example.com',
     first_name: 'Anna',
-    last_name: 'Reber',
+    last_name: 'Muster',
     admin: true
   })
   assert.strictEqual(directory.binds.length, 2)
@@ -123,10 +124,39 @@ test('a direct bind through the user DN template reads the profile as the user',
     username_attr: 'uid'
   }, [{ dn: 'uid=anna,cn=users,cn=accounts,dc=example,dc=com', attributes: { ipaUniqueID: ['ipa-1'], uid: ['anna'] } }])
   var identity = plugin.authenticate('anna', 'secret')
-  assert.strictEqual(directory.binds.length, 1)
-  assert.strictEqual(directory.binds[0].bindDn, 'uid=anna,cn=users,cn=accounts,dc=example,dc=com')
+  assert.deepStrictEqual(directory.binds.map(function (b) { return b.bindDn }), ['uid=anna,cn=users,cn=accounts,dc=example,dc=com', 'uid=anna,cn=users,cn=accounts,dc=example,dc=com'])
   assert.strictEqual(identity.id, 'ipa-1')
   assert.strictEqual(identity.username, 'anna')
+})
+
+test('a password that opens the template name does not sign in as another person the filter finds', function () {
+  reset({
+    url: 'ldaps://dc.example.com',
+    user_base_dn: 'DC=example,DC=com',
+    user_filter: '(|(sAMAccountName={username})(mail={username}))',
+    user_dn_template: '{username}@example.com'
+  }, [annaEntry], [annaEntry.dn])
+  assert.strictEqual(plugin.authenticate('boris', 'password of boris'), false)
+  assert.deepStrictEqual(directory.binds.map(function (b) { return [b.bindDn, b.password] }), [
+    ['boris@example.com', 'password of boris'],
+    [annaEntry.dn, 'password of boris']
+  ])
+})
+
+test('the plugin takes part in sign-ins only once a sign-in can work', function () {
+  function load(changes) {
+    config = Object.assign({}, serviceConfig, changes)
+    registered = []
+    delete require.cache[require.resolve('./main.js')]
+    require('./main.js')
+    return registered.length
+  }
+  assert.strictEqual(load({}), 1)
+  assert.strictEqual(load({ bind_dn: '', user_dn_template: '{username}@example.com' }), 1)
+  var incomplete = [{ url: '' }, { user_base_dn: ' ' }, { user_filter: '' }, { bind_password: '' }, { bind_dn: '' }]
+  incomplete.forEach(function (changes) {
+    assert.strictEqual(load(changes), 0, JSON.stringify(changes))
+  })
 })
 
 test('the DN is the fallback id and DN comparison ignores case and spacing', function () {

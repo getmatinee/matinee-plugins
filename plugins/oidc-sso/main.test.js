@@ -15,13 +15,14 @@ var config = {}
 var store = {}
 var fetches = []
 var provider = {}
+var registered = []
 
 global.matinee = {
-  manifest: { id: 'oidc-sso', name: 'OpenID Connect Single Sign-on', version: 'test' },
+  manifest: { name: 'OpenID Connect Single Sign-on', version: 'test' },
   log: function () {},
   debug: function () {},
   getConfig: function () { return config },
-  auth: { registerProvider: function () {}, issueTicket: function () { return 'ticket' } },
+  auth: { registerProvider: function (def) { registered.push(def) }, issueTicket: function () { return 'ticket' } },
   http: {
     fetch: function (url, opts) {
       fetches.push({ url: url, opts: opts })
@@ -37,6 +38,7 @@ global.matinee = {
     sha256: function (text, encoding) {
       return nodeCrypto.createHash('sha256').update(String(text), 'utf8').digest(encoding === 'base64url' ? 'base64url' : 'hex')
     },
+    base64: function (text) { return Buffer.from(String(text), 'utf8').toString('base64') },
     base64Decode: function (text) { return Buffer.from(String(text), 'base64url').toString('utf8') }
   },
   storage: {
@@ -69,7 +71,7 @@ test('claims map onto the identity and the admin group decides the admin flag', 
     preferred_username: 'anna',
     email: 'anna@example.com',
     given_name: 'Anna',
-    family_name: 'Reber',
+    family_name: 'Muster',
     groups: ['staff', 'matinee-admins']
   }, cfg)
   assert.deepStrictEqual(identity, {
@@ -77,11 +79,17 @@ test('claims map onto the identity and the admin group decides the admin flag', 
     username: 'anna',
     email: 'anna@example.com',
     first_name: 'Anna',
-    last_name: 'Reber',
+    last_name: 'Muster',
     admin: true
   })
   assert.strictEqual(plugin.identityFromClaims({ sub: 's', preferred_username: 'x', groups: ['staff'] }, cfg).admin, false)
-  assert.strictEqual(plugin.identityFromClaims({ sub: 's', preferred_username: 'x' }, cfg).admin, false)
+  assert.strictEqual(plugin.identityFromClaims({ sub: 's', preferred_username: 'x', groups: [] }, cfg).admin, false)
+  assert.strictEqual(plugin.identityFromClaims({ sub: 's', preferred_username: 'x', groups: 'matinee-admins' }, cfg).admin, true)
+})
+
+test('a token without the groups claim leaves the admin flag to Matinee', function () {
+  config = { admin_group: 'matinee-admins' }
+  assert.strictEqual(plugin.identityFromClaims({ sub: 's', preferred_username: 'x' }, plugin.settings()).admin, undefined)
 })
 
 test('without an admin group the admin flag is left to Matinee and custom claims apply', function () {
@@ -169,4 +177,46 @@ test('an id token minted for another sign-in is refused', function () {
 test('the web origin falls back to the API origin without its /api suffix', function () {
   assert.strictEqual(plugin.webBase({ baseUrl: 'https://host/api', webUrl: 'https://watch.example.test/' }), 'https://watch.example.test')
   assert.strictEqual(plugin.webBase({ baseUrl: 'https://host/api', webUrl: '' }), 'https://host')
+})
+
+test('the redirect URI names the plugin without help from the manifest', function () {
+  store = {}
+  config = { issuer: 'https://idp.test', client_id: 'matinee', client_secret: 'secret' }
+  fakeProvider(function () { return '' })
+  assert.strictEqual(startSignIn().url.searchParams.get('redirect_uri'), 'https://host/api/plugins/oidc-sso/callback')
+})
+
+test('the client secret travels the way the provider supports, and over HTTP Basic when it names none', function () {
+  function tokenCall(methods) {
+    store = {}
+    fetches = []
+    config = { issuer: 'https://idp.test', client_id: 'matinee', client_secret: 's:e/cret' }
+    var started = null
+    fakeProvider(function () { return started.nonce })
+    if (methods) provider['https://idp.test/.well-known/openid-configuration'].token_endpoint_auth_methods_supported = methods
+    delete require.cache[require.resolve('./main.js')]
+    plugin = require('./main.js')
+    started = startSignIn()
+    plugin.finish({ baseUrl: 'https://host/api', webUrl: 'https://host', query: { code: 'c', state: started.state }, cookies: { state: started.state } })
+    var call = fetches.filter(function (f) { return f.url === 'https://idp.test/token' })[0]
+    return { header: call.opts.headers.Authorization, secret: new URLSearchParams(call.opts.body).get('client_secret') }
+  }
+  var basic = { header: 'Basic ' + Buffer.from('matinee:s%3Ae%2Fcret').toString('base64'), secret: null }
+  assert.deepStrictEqual(tokenCall(null), basic)
+  assert.deepStrictEqual(tokenCall(['client_secret_basic', 'private_key_jwt']), basic)
+  assert.deepStrictEqual(tokenCall(['client_secret_basic', 'client_secret_post']), { header: undefined, secret: 's:e/cret' })
+})
+
+test('the login button appears only once issuer, client ID and client secret are set', function () {
+  function load(changes) {
+    config = Object.assign({ issuer: 'https://idp.test', client_id: 'matinee', client_secret: 'secret' }, changes)
+    registered = []
+    delete require.cache[require.resolve('./main.js')]
+    require('./main.js')
+    return registered.length
+  }
+  assert.strictEqual(load({}), 1)
+  assert.strictEqual(load({ issuer: '' }), 0)
+  assert.strictEqual(load({ client_id: '' }), 0)
+  assert.strictEqual(load({ client_secret: '' }), 0)
 })
