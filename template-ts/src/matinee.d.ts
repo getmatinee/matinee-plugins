@@ -9,13 +9,14 @@
 interface MatineeConfigField {
   key: string
   label: string
-  type?: 'text' | 'password' | 'number' | 'boolean' | 'button' | 'select' | 'multiselect' | 'info' | 'usermatch' | 'list'
+  type?: 'text' | 'password' | 'number' | 'boolean' | 'button' | 'select' | 'multiselect' | 'info' | 'usermatch' | 'list' | 'section'
   required?: boolean
   description?: string
   action?: string
   options_hook?: string
   status_hook?: string
   placeholder?: string
+  collapsed?: boolean
   fields?: MatineeConfigField[]
   add_label?: string
   remove_hook?: string
@@ -218,6 +219,7 @@ interface MatineeLibraryDefinition {
   baseUrl: string
   folder?: string
   squarePosters?: boolean
+  newestFirst?: boolean
   headers?: Record<string, string>
   insecure?: boolean
 }
