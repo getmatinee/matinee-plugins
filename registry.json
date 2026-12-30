@@ -2,26 +2,9 @@
   "name": "Matinee Community Plugins",
   "plugins": [
     {
-      "id": "hello-world",
-      "name": "Hello World",
-      "description": "Minimal example plugin that shows config, events, storage and scheduling.",
-      "author": "Michael André Reber",
-      "homepage": "https://github.com/getmatinee/matinee-plugins/tree/main/plugins/hello-world",
-      "scopes": [
-        "storage"
-      ],
-      "versions": [
-        {
-          "version": "1.0.3",
-          "matinee_min": "2.1.0",
-          "source": "plugins/hello-world/"
-        }
-      ]
-    },
-    {
       "id": "migrate-emby",
-      "name": "Emby Watch-State Migration",
-      "description": "Migrate watched flags and resume positions per user from an Emby server into Matinee.",
+      "name": "Emby and Jellyfin Watch-State Migration",
+      "description": "Migrate watched flags and resume positions per user from an Emby or Jellyfin server into Matinee.",
       "author": "Anna Reber",
       "homepage": "https://github.com/getmatinee/matinee-plugins/tree/main/plugins/migrate-emby",
       "scopes": [
@@ -31,8 +14,8 @@
       ],
       "versions": [
         {
-          "version": "1.1.1",
-          "matinee_min": "2.2.0",
+          "version": "1.3.0",
+          "matinee_min": "2.3.0",
           "source": "plugins/migrate-emby/"
         }
       ]
@@ -50,8 +33,8 @@
       ],
       "versions": [
         {
-          "version": "0.10.1",
-          "matinee_min": "2.2.0",
+          "version": "0.11.0",
+          "matinee_min": "2.3.0",
           "source": "plugins/migrate-plex/"
         }
       ]
@@ -69,8 +52,8 @@
       ],
       "versions": [
         {
-          "version": "0.11.1",
-          "matinee_min": "2.2.1",
+          "version": "0.12.0",
+          "matinee_min": "2.3.0",
           "source": "plugins/spotify-sync/"
         }
       ]
@@ -87,8 +70,8 @@
       ],
       "versions": [
         {
-          "version": "0.2.6",
-          "matinee_min": "2.2.1",
+          "version": "0.2.7",
+          "matinee_min": "2.3.0",
           "source": "plugins/ldap-sso/"
         }
       ]
@@ -106,9 +89,29 @@
       ],
       "versions": [
         {
-          "version": "0.3.1",
-          "matinee_min": "2.2.1",
+          "version": "0.3.2",
+          "matinee_min": "2.3.0",
           "source": "plugins/oidc-sso/"
+        }
+      ]
+    },
+    {
+      "id": "tubearchivist",
+      "name": "TubeArchivist Libraries",
+      "description": "Show the videos of one or more TubeArchivist servers as Matinee libraries. Channels become series, years become seasons, and every Matinee app plays the videos.",
+      "author": "Michael André Reber",
+      "homepage": "https://github.com/getmatinee/matinee-plugins/tree/main/plugins/tubearchivist",
+      "scopes": [
+        "libraries",
+        "network",
+        "storage",
+        "watch-states"
+      ],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "matinee_min": "2.3.0",
+          "source": "plugins/tubearchivist/"
         }
       ]
     }
