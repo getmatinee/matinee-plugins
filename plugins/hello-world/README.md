@@ -14,9 +14,14 @@ Read it alongside [the plugin API reference](../../docs/plugin-api.md).
 
 ## Install
 
-1. Open **Server settings -> Plugins** and install "Hello World" from the catalog. The install enables the plugin.
-2. Click **Configure** on the plugin and enter a greeting. The greeting saves when you leave the field.
-3. Read the **Logs** section of the same dialog, which shows the load line with your greeting, one line after each library scan, and a heartbeat line every hour.
+The stock catalog does not list the plugin. Install it from a registry of your own:
+
+1. Fork this repository, copy `plugins/hello-world` to a directory named after a new id, and set that id in its `manifest.json`.
+2. Add an entry for the id to `registry.json` on the `main` branch of the fork, as described in [the registry format](../../docs/registry.md).
+3. Open **Server settings -> Plugins** and add the fork's URL with **Add registry**.
+4. Install the plugin from the catalog. The install enables it.
+5. Click **Configure** on the plugin and enter a greeting. The greeting saves when you leave the field.
+6. Read the **Logs** section of the same dialog, which shows the load line with your greeting, one line after each library scan, and a heartbeat line every hour.
 
 ## Permissions
 
