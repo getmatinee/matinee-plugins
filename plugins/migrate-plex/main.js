@@ -8,8 +8,14 @@
 'use strict'
 
 var PAGE_SIZE = 200
-var TICK_BUDGET_MS = 55000
+// Every title of the history can cost a request of its own
+var HISTORY_PAGE_SIZE = 50
+// The web app waits 30 seconds for a hook, and a hook waits for the running tick
+var TICK_BUDGET_MS = 20000
 var STATUS_CACHE_MS = 30000
+var MAX_ATTEMPTS = 5
+// Raised whenever the stored form of a run changes, so a run another plugin version left behind starts over
+var RUN_FORMAT = 2
 
 var statusCache = null
 var PLEXTV = 'https://plex.tv'
@@ -27,6 +33,10 @@ function plural(n, one, many) {
   return n + ' ' + (n === 1 ? one : many)
 }
 
+function errorText(e) {
+  return String(e && e.message ? e.message : e)
+}
+
 function sentence(text) {
   text = String(text).trim()
   return /[.!?]$/.test(text) ? text : text + '.'
@@ -38,7 +48,6 @@ var PHASES = {
   movies: 'copying movies',
   shows: 'matching series',
   episodes: 'copying episodes',
-  reconcile: 'unwatching items',
   nextsection: 'moving to the next library',
   nextuser: 'finishing the user'
 }
@@ -55,6 +64,37 @@ function loadJSON(key) {
 
 function saveJSON(key, value) {
   matinee.storage.set(key, JSON.stringify(value))
+}
+
+// Grows a value over numbered keys, since one key holds at most 64 KiB. The count is written last, so an interrupted write leaves the earlier parts intact
+function appendPart(key, value) {
+  var count = Number(matinee.storage.get(key)) || 0
+  saveJSON(key + '.' + count, value)
+  matinee.storage.set(key, String(count + 1))
+}
+
+function loadParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  var parts = []
+  for (var i = 0; i < count; i++) parts.push(loadJSON(key + '.' + i))
+  return parts
+}
+
+function deleteParts(key) {
+  var count = Number(matinee.storage.get(key)) || 0
+  for (var i = 0; i < count; i++) matinee.storage.delete(key + '.' + i)
+  matinee.storage.delete(key)
+}
+
+function loadMap(key) {
+  return Object.assign.apply(Object, [{}].concat(loadParts(key)))
+}
+
+function clearRun() {
+  matinee.storage.delete('run.request')
+  matinee.storage.delete('run.cursor')
+  deleteParts('run.seriesmap')
+  deleteParts('run.rkmap')
 }
 
 function qs(obj) {
@@ -102,7 +142,9 @@ function plexRequest(method, url, token) {
   var insecure = Boolean(matinee.getConfig().insecure) && url.indexOf(PLEXTV) !== 0
   var res = matinee.http.fetch(url, { method: method, headers: plexHeaders(token), insecure: insecure })
   if (res.status >= 400) {
-    throw new Error('Plex answered ' + res.status + ' for ' + url.split('?')[0])
+    var err = new Error('Plex answered ' + res.status + ' for ' + url.split('?')[0])
+    err.status = res.status
+    throw err
   }
   return JSON.parse(res.body)
 }
@@ -137,8 +179,9 @@ function checkPin() {
     }
     dbg('pin poll: not yet authorized')
   } catch (e) {
-    // invalid pin
-    matinee.storage.delete('pin')
+    // plex.tv answers 404 for a code that is spent or expired, while any other failure leaves the code valid
+    if (e && e.status === 404) matinee.storage.delete('pin')
+    else dbg('pin poll failed: ' + errorText(e))
   }
   return null
 }
@@ -218,11 +261,19 @@ function resolvePairs(matched, logSkips) {
       out.push({ remoteId: m.remoteId, remoteName: m.remoteName, external: m.external, accountId: m.accountId, matineeId: m.matineeId, matineeName: m.matineeName })
     }
   }
+  if (hasPairs && logSkips) {
+    var listed = matched.map(function (m) { return m.remoteId })
+    for (var remoteId in pairs) {
+      if (!pairs[remoteId] || listed.indexOf(remoteId) !== -1) continue
+      var paired = byId[String(pairs[remoteId])]
+      matinee.log('skipping the Plex user paired with ' + (paired ? paired.username : 'a deleted Matinee user') + ': Plex did not list that user')
+    }
+  }
   return out
 }
 
-// External accounts expose only watched flags through the server playback history
-function fetchRemoteUsers(token) {
+// External accounts expose only watched flags through the server playback history. The failed requests go into problems, which may be left out
+function fetchRemoteUsers(token, problems) {
   var out = []
   var seen = {}
   var me = plexRequest('GET', PLEXTV + '/api/v2/user', token)
@@ -241,6 +292,7 @@ function fetchRemoteUsers(token) {
       out.push({ id: String(u.uuid), name: hname, protected: u.protected === true })
     }
   } catch (e) {
+    if (problems) problems.push('could not read the Plex Home users: ' + errorText(e))
   }
   // Servers without the accounts endpoint migrate the owner and home users only
   try {
@@ -255,6 +307,7 @@ function fetchRemoteUsers(token) {
       out.push({ id: 'acct:' + a.id, accountId: String(a.id), name: aname, external: true })
     }
   } catch (e) {
+    if (problems) problems.push('could not read the shared Plex accounts: ' + errorText(e))
   }
   return out
 }
@@ -347,7 +400,7 @@ matinee.http.onRequest('status', function () {
     return { body: JSON.stringify({ text: 'Enter code ' + pin.code + ' at https://plex.tv/link.' }) }
   }
   if (!token) {
-    return { body: JSON.stringify({ text: 'The Plex account is not linked. Use "Connect Plex account" or paste a token into "Plex token (manual fallback)", then save.' }) }
+    return { body: JSON.stringify({ text: 'The Plex account is not linked. Connect it or enter a token.' }) }
   }
   // Linked from here on, so the manual token field is redundant and hidden
   var hide = ['plex_token']
@@ -373,7 +426,7 @@ matinee.http.onRequest('status', function () {
       if (names.length) lines.push(names.join(', '))
       text = lines.join('\n')
     } catch (e) {
-      text = 'Could not connect. ' + sentence(e && e.message ? e.message : String(e)) + ' Check the server URL and the account link.'
+      text = 'Could not connect. ' + sentence(errorText(e)) + ' Check the server URL and the account link.'
     }
     statusCache = { at: Date.now(), text: text }
   }
@@ -423,10 +476,20 @@ matinee.http.onRequest('run', function () {
   return { body: JSON.stringify({}) }
 })
 
+matinee.http.onRequest('cancel', function () {
+  if (!loadJSON('run.cursor') && matinee.storage.get('run.request') !== '1') {
+    return { body: JSON.stringify({ message: 'No migration is running.' }) }
+  }
+  clearRun()
+  matinee.log('migration cancelled')
+  act({ key: 'migration', done: true })
+  return { body: JSON.stringify({ message: 'The migration was cancelled.' }) }
+})
+
 function runProgress(cursor) {
   var w = cursor.sections.length ? Math.min(cursor.sectionIdx / cursor.sections.length, 1) : 0
   if (cursor.phase === 'history') w = 0.5
-  if (cursor.phase === 'reconcile' || cursor.phase === 'nextuser') w = 1
+  if (cursor.phase === 'nextuser') w = 1
   var base = cursor.users.length ? (cursor.userIdx + w) / cursor.users.length : 0
   return Math.min(99, Math.floor(base * 100))
 }
@@ -450,6 +513,10 @@ matinee.http.onRequest('last-run', function () {
     lines.push('Last run: ' + formatTime(last.completedAt) + (last.fullSync ? ', full sync' : ''))
     for (var i = 0; i < (last.users || []).length; i++) {
       var u = last.users[i]
+      if (u.error) {
+        lines.push(u.name + ': skipped after ' + MAX_ATTEMPTS + ' failed attempts. ' + sentence(u.error))
+        continue
+      }
       lines.push(
         u.name + ': ' + u.updated + ' updated, ' + u.skipped + ' already current, ' +
         u.unmatched + ' unmatched' + (last.fullSync ? ', ' + u.unwatched + ' unwatched' : '')
@@ -473,12 +540,14 @@ function startRun() {
     return null
   }
   var matched
+  var problems = []
   try {
-    matched = matchUsers(fetchRemoteUsers(token))
+    matched = matchUsers(fetchRemoteUsers(token, problems))
   } catch (e) {
-    matinee.log('migration skipped: ' + (e && e.message ? e.message : String(e)))
+    matinee.log('migration skipped: ' + errorText(e))
     return null
   }
+  for (var p = 0; p < problems.length; p++) matinee.log(problems[p])
   var resolved = resolvePairs(matched, true)
   var users = []
   for (var i = 0; i < resolved.length; i++) {
@@ -497,6 +566,7 @@ function startRun() {
     return null
   }
   var cursor = {
+    format: RUN_FORMAT,
     users: users,
     userIdx: 0,
     phase: 'sections',
@@ -529,7 +599,7 @@ function stepSections(cursor) {
     if (d.type === 'movie') cursor.sections.push({ key: String(d.key), kind: 'movie' })
     else if (d.type === 'show') cursor.sections.push({ key: String(d.key), kind: 'show' })
   }
-  saveJSON('run.seriesmap', {})
+  deleteParts('run.seriesmap')
   dbg(user.remoteName + ' has ' + plural(cursor.sections.length, 'library', 'libraries'))
   cursor.sectionIdx = 0
   cursor.offset = 0
@@ -549,28 +619,29 @@ function writeState(userId, fileId, opts, states) {
   states[fileId] = state
 }
 
-function applyItem(user, item, files, states, universe, sourceWatched, fullSync) {
+function applyItem(user, item, files, states, fullSync) {
   var watched = Number(item.viewCount) > 0
   var position = Math.floor(Number(item.viewOffset || 0) / 1000)
   var lastPlayed = rfc3339(item.lastViewedAt)
 
   for (var i = 0; i < files.length; i++) {
     var fileId = files[i]
-    if (fullSync) {
-      universe[fileId] = true
-      if (watched) sourceWatched[fileId] = true
-    }
     var existing = states[fileId]
     if (fullSync) {
-      var samePos = existing && Math.floor(existing.position_seconds) === position
-      if (existing && existing.watched === watched && samePos) {
+      // Any stored state without the watched flag shows up in "Continue watching", so a title played on neither side gets none
+      var same = existing
+        ? existing.watched === watched && Math.floor(existing.position_seconds) === position
+        : !watched && position === 0
+      if (same) {
         user.stats.skipped++
         continue
       }
+      var unwatches = Boolean(existing && existing.watched && !watched)
       var opts = { watched: watched, positionSeconds: position }
       if (lastPlayed) opts.lastPlayedAt = lastPlayed
       writeState(user.matineeId, fileId, opts, states)
-      user.stats.updated++
+      if (unwatches) user.stats.unwatched++
+      else user.stats.updated++
       continue
     }
     if (watched) {
@@ -627,8 +698,6 @@ function stepMovies(cursor) {
   var container = sectionPage(tokenFor(user), cursor.sections[cursor.sectionIdx].key, 1, cursor.offset)
   var items = container.Metadata || []
   var states = loadStates(user)
-  var universe = cursor.fullSync ? loadJSON('run.universe') || {} : {}
-  var sourceWatched = cursor.fullSync ? loadJSON('run.watched') || {} : {}
   for (var i = 0; i < items.length; i++) {
     var item = items[i]
     if (!item) continue
@@ -644,11 +713,7 @@ function stepMovies(cursor) {
       user.stats.unmatched++
       continue
     }
-    applyItem(user, item, files, states, universe, sourceWatched, cursor.fullSync)
-  }
-  if (cursor.fullSync) {
-    saveJSON('run.universe', universe)
-    saveJSON('run.watched', sourceWatched)
+    applyItem(user, item, files, states, cursor.fullSync)
   }
   if (advancePage(cursor, container)) {
     cursor.offset = 0
@@ -660,12 +725,12 @@ function stepShows(cursor) {
   var user = cursor.users[cursor.userIdx]
   var container = sectionPage(tokenFor(user), cursor.sections[cursor.sectionIdx].key, 2, cursor.offset)
   var items = container.Metadata || []
-  var map = loadJSON('run.seriesmap') || {}
+  var map = {}
   for (var i = 0; i < items.length; i++) {
     var item = items[i]
     if (item && item.ratingKey) map[String(item.ratingKey)] = guidsOf(item)
   }
-  saveJSON('run.seriesmap', map)
+  appendPart('run.seriesmap', map)
   if (advancePage(cursor, container)) {
     cursor.offset = 0
     cursor.phase = 'episodes'
@@ -676,10 +741,8 @@ function stepEpisodes(cursor) {
   var user = cursor.users[cursor.userIdx]
   var container = sectionPage(tokenFor(user), cursor.sections[cursor.sectionIdx].key, 4, cursor.offset)
   var items = container.Metadata || []
-  var map = loadJSON('run.seriesmap') || {}
+  var map = loadMap('run.seriesmap')
   var states = loadStates(user)
-  var universe = cursor.fullSync ? loadJSON('run.universe') || {} : {}
-  var sourceWatched = cursor.fullSync ? loadJSON('run.watched') || {} : {}
   for (var i = 0; i < items.length; i++) {
     var item = items[i]
     if (!item) continue
@@ -697,34 +760,12 @@ function stepEpisodes(cursor) {
       user.stats.unmatched++
       continue
     }
-    applyItem(user, item, files, states, universe, sourceWatched, cursor.fullSync)
-  }
-  if (cursor.fullSync) {
-    saveJSON('run.universe', universe)
-    saveJSON('run.watched', sourceWatched)
+    applyItem(user, item, files, states, cursor.fullSync)
   }
   if (advancePage(cursor, container)) {
     cursor.offset = 0
     cursor.phase = 'nextsection'
   }
-}
-
-// The full-sync pass that clears local watched flags the source has since dropped
-function stepReconcile(cursor) {
-  var user = cursor.users[cursor.userIdx]
-  var universe = loadJSON('run.universe') || {}
-  var sourceWatched = loadJSON('run.watched') || {}
-  var stored = matinee.watch.getStates(user.matineeId)
-  for (var i = 0; i < stored.length; i++) {
-    var st = stored[i]
-    if (!st.watched) continue
-    if (!universe[st.media_file_id]) continue
-    if (sourceWatched[st.media_file_id]) continue
-    matinee.watch.setState(user.matineeId, st.media_file_id, { watched: false, positionSeconds: 0 })
-    user.stats.unwatched++
-  }
-  dbg('reconcile ' + user.remoteName + ': ' + user.stats.unwatched + ' unwatched')
-  cursor.phase = 'nextuser'
 }
 
 function stepNextSection(cursor) {
@@ -734,15 +775,14 @@ function stepNextSection(cursor) {
     cursor.phase = nextSectionPhase(cursor)
     return
   }
-  cursor.phase = cursor.fullSync ? 'reconcile' : 'nextuser'
+  cursor.phase = 'nextuser'
 }
 
-// Provider IDs are cached across the migration run
-function guidsForRatingKey(ratingKey) {
+// Asks for each title once per run. A new answer goes into both known and fresh
+function guidsForRatingKey(ratingKey, known, fresh) {
   if (!ratingKey) return {}
-  var map = loadJSON('run.rkmap') || {}
   var key = String(ratingKey)
-  if (Object.prototype.hasOwnProperty.call(map, key)) return map[key]
+  if (Object.prototype.hasOwnProperty.call(known, key)) return known[key]
   var ids = {}
   try {
     var data = plexRequest('GET', baseUrl() + '/library/metadata/' + encodeURIComponent(key) + '?includeGuids=1', ownerToken())
@@ -750,8 +790,8 @@ function guidsForRatingKey(ratingKey) {
     if (meta.length) ids = guidsOf(meta[0])
   } catch (e) {
   }
-  map[key] = ids
-  saveJSON('run.rkmap', map)
+  known[key] = ids
+  fresh[key] = ids
   return ids
 }
 
@@ -760,21 +800,23 @@ function stepHistory(cursor) {
   var url = baseUrl() + '/status/sessions/history/all?' + qs({
     accountID: user.accountId,
     'X-Plex-Container-Start': cursor.offset,
-    'X-Plex-Container-Size': PAGE_SIZE,
+    'X-Plex-Container-Size': HISTORY_PAGE_SIZE,
     sort: 'viewedAt:desc'
   })
   var container = ((plexRequest('GET', url, ownerToken()) || {}).MediaContainer) || {}
   var items = container.Metadata || []
   var states = loadStates(user)
+  var known = loadMap('run.rkmap')
+  var fresh = {}
   for (var i = 0; i < items.length; i++) {
     var item = items[i]
     if (!item) continue
     var files = []
     if (item.type === 'movie') {
-      var mids = guidsForRatingKey(item.ratingKey)
+      var mids = guidsForRatingKey(item.ratingKey, known, fresh)
       if (hasProviderIds(mids)) files = matinee.media.findByProviderIds(providerQuery('movie', mids))
     } else if (item.type === 'episode') {
-      var sids = guidsForRatingKey(item.grandparentRatingKey)
+      var sids = guidsForRatingKey(item.grandparentRatingKey, known, fresh)
       var season = Number(item.parentIndex)
       var episode = Number(item.index)
       if (hasProviderIds(sids) && isFinite(season) && isFinite(episode)) {
@@ -794,15 +836,16 @@ function stepHistory(cursor) {
       }
       var opts = { watched: true }
       if (lastPlayed) opts.lastPlayedAt = lastPlayed
-      matinee.watch.setState(user.matineeId, files[f], opts)
+      writeState(user.matineeId, files[f], opts, states)
       user.stats.updated++
     }
   }
+  if (Object.keys(fresh).length) appendPart('run.rkmap', fresh)
   var total = Number(container.totalSize)
   if (!isFinite(total)) total = Number(container.size) || 0
   dbg(user.remoteName + ' history: ' + items.length + ' at offset ' + cursor.offset + ' of ' + total +
     ' (' + user.stats.updated + ' updated, ' + user.stats.skipped + ' current, ' + user.stats.unmatched + ' unmatched)')
-  cursor.offset += PAGE_SIZE
+  cursor.offset += HISTORY_PAGE_SIZE
   if (cursor.offset >= total || !items.length) {
     cursor.phase = 'nextuser'
   }
@@ -810,18 +853,21 @@ function stepHistory(cursor) {
 
 function stepNextUser(cursor) {
   var done = cursor.users[cursor.userIdx]
-  matinee.log(
-    'migrated ' + done.remoteName + ': ' + done.stats.updated + ' updated, ' +
-    done.stats.skipped + ' already current, ' + done.stats.unmatched + ' unmatched' +
-    (cursor.fullSync ? ', ' + done.stats.unwatched + ' unwatched' : '')
-  )
-  matinee.storage.delete('run.universe')
-  matinee.storage.delete('run.watched')
+  if (done.error) {
+    matinee.log('skipping ' + done.remoteName + ' after ' + MAX_ATTEMPTS + ' failed attempts: ' + done.error)
+  } else {
+    matinee.log(
+      'migrated ' + done.remoteName + ': ' + done.stats.updated + ' updated, ' +
+      done.stats.skipped + ' already current, ' + done.stats.unmatched + ' unmatched' +
+      (cursor.fullSync ? ', ' + done.stats.unwatched + ' unwatched' : '')
+    )
+  }
   cursor.userIdx++
   cursor.phase = 'sections'
   cursor.offset = 0
   if (cursor.userIdx >= cursor.users.length) {
     var summary = { completedAt: Date.now(), fullSync: cursor.fullSync, users: [] }
+    var failed = 0
     for (var i = 0; i < cursor.users.length; i++) {
       var u = cursor.users[i]
       summary.users.push({
@@ -829,15 +875,16 @@ function stepNextUser(cursor) {
         updated: u.stats.updated,
         skipped: u.stats.skipped,
         unmatched: u.stats.unmatched,
-        unwatched: u.stats.unwatched
+        unwatched: u.stats.unwatched,
+        error: u.error
       })
+      if (u.error) failed++
     }
     saveJSON('run.last', summary)
-    matinee.storage.delete('run.cursor')
-    matinee.storage.delete('run.seriesmap')
-    matinee.storage.delete('run.rkmap')
-    matinee.log('migration complete for ' + plural(cursor.users.length, 'user', 'users'))
-    act({ key: 'migration', done: true, message: 'Plex migration finished for ' + plural(cursor.users.length, 'user', 'users') })
+    clearRun()
+    var outcome = plural(cursor.users.length - failed, 'user', 'users') + (failed ? ', ' + failed + ' skipped' : '')
+    matinee.log('migration complete for ' + outcome)
+    act({ key: 'migration', done: true, message: 'Plex migration finished for ' + outcome })
     return false
   }
   return true
@@ -850,25 +897,44 @@ function step(cursor) {
     else if (cursor.phase === 'movies') stepMovies(cursor)
     else if (cursor.phase === 'shows') stepShows(cursor)
     else if (cursor.phase === 'episodes') stepEpisodes(cursor)
-    else if (cursor.phase === 'reconcile') stepReconcile(cursor)
     if (cursor.phase === 'nextsection') stepNextSection(cursor)
     if (cursor.phase === 'nextuser' && !stepNextUser(cursor)) return false
     if (cursor.retries) cursor.retries = 0
     saveJSON('run.cursor', cursor)
     return true
   } catch (e) {
+    var user = cursor.users[cursor.userIdx]
+    var reason = errorText(e).slice(0, 300)
+    // Plex may have retired the token, so the next attempt asks for a new one
+    delete userTokens[user.remoteId]
     cursor.retries = (cursor.retries || 0) + 1
+    if (cursor.retries < MAX_ATTEMPTS) {
+      saveJSON('run.cursor', cursor)
+      matinee.log('migration error (attempt ' + cursor.retries + ' of ' + MAX_ATTEMPTS + ', will retry): ' + reason)
+      return false
+    }
+    user.error = reason
+    cursor.retries = 0
+    if (!stepNextUser(cursor)) return false
     saveJSON('run.cursor', cursor)
-    matinee.log('migration error (attempt ' + cursor.retries + ', will retry): ' + (e && e.message ? e.message : String(e)))
-    return false
+    return true
   }
 }
 
+// Reserves time for another page, so a tick ends within its budget
 matinee.schedule(1, function () {
   stateCache = null
   if (!ownerToken()) checkPin()
 
   var cursor = loadJSON('run.cursor')
+  if (cursor && cursor.format !== RUN_FORMAT) {
+    clearRun()
+    matinee.storage.delete('run.universe')
+    matinee.storage.delete('run.watched')
+    matinee.storage.set('run.request', '1')
+    matinee.log('starting the unfinished migration over')
+    cursor = null
+  }
   if (!cursor) {
     if (matinee.storage.get('run.request') !== '1') return
     cursor = startRun()
